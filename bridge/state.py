@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from os import chmod
 from pathlib import Path
 from typing import Literal
 
@@ -34,6 +35,7 @@ class State:
         self._path = path
         self._max_bot_turns = max_bot_turns
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._restrict_database_files()
         with self._transaction(initialize=True) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS claims (
@@ -64,9 +66,16 @@ class State:
             if initialize:
                 db.execute("PRAGMA journal_mode = WAL").fetchone()
             db.execute("PRAGMA synchronous = FULL")
+            self._restrict_database_files()
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 yield db
+
+    def _restrict_database_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            candidate = self._path.with_name(self._path.name + suffix)
+            if candidate.exists():
+                chmod(candidate, 0o600)
 
     def bind(self, workspace_id: str, channel_id: str, session_id: str) -> None:
         expected = (workspace_id, channel_id, session_id)

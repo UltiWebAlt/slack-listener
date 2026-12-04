@@ -217,6 +217,17 @@ class StateTests(unittest.TestCase):
         state.bind("T1", "C1", "session1")
         self.assertEqual(state.continue_thread(None).kind, "none")
 
+    def test_database_files_are_owner_only(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge.sqlite3"
+            state = State(path, 2)
+            state.bind("T1", "C1", "session1")
+            self.assertEqual(state.continue_thread(None).kind, "none")
+            for suffix in ("", "-wal", "-shm"):
+                candidate = path.with_name(path.name + suffix)
+                if candidate.exists():
+                    self.assertEqual(stat.S_IMODE(candidate.stat().st_mode), 0o600, candidate.name)
+
     def test_decision_has_only_the_required_fields_and_is_frozen(self):
         decision = State(self.path, 1).claim(self.event())
         self.assertEqual(

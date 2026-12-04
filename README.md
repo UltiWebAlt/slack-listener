@@ -68,6 +68,8 @@ Plain `continue` in Slack is the owner control. Send it as an exact message:
 
 In the OpenCode TUI, use `/continue` or `/continue <thread_ts>`. The slash command calls the local control socket and reports the result in a toast. It never submits a prompt. Plain text in the TUI composer remains ordinary agent input.
 
+`/continue` without an argument follows the Slack rules above and asks when several threads are paused. `/continue <thread_ts>` is a deliberate explicit choice: it resumes that one paused thread even while others are paused, and fails if that thread is not paused. Slack deliberately cannot do this, because a thread ID typed as a Slack message would be queued as ordinary inbox text.
+
 ### Local control socket
 
 The control server listens on `control_socket` from `bridge.toml`. It is a private Unix socket:
@@ -93,7 +95,8 @@ If the socket is unavailable or the request fails, the command shows an error to
 ## Failure behavior
 
 - A run without a provable completion posts nothing to Slack.
-- An ambiguous Slack post is not retried automatically.
+- An ambiguous Slack post is not retried automatically. If the post fails, the turn stays spent and the owner sees no Slack notice; the run is not repeated.
+- `/continue` from the TUI times out after a few seconds while another run holds the orchestration lock. The toast reports the timeout and no run is started; retry once the run finishes.
 - A paused thread selection is never guessed. Multiple candidates are listed by exact thread ID.
 - Invalid local control requests do nothing.
 - If the control socket cannot be created safely, the bridge does not start the control server.
