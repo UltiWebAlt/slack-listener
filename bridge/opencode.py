@@ -1,9 +1,12 @@
 import json
 from base64 import b64encode
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from io import BufferedReader, RawIOBase
+from socket import create_connection
 from time import monotonic
+from typing import Protocol
 from urllib.parse import quote, urlsplit
 
 _TIMEOUT = 30.0
@@ -19,18 +22,70 @@ class OpenCodeError(RuntimeError):
     pass
 
 
-def _sse_events(response: HTTPResponse) -> Iterator[dict]:
-    deadline = monotonic() + _TIMEOUT
-    event = ""
-    data: list[str] = []
-    while monotonic() < deadline:
-        raw = response.readline()
-        if monotonic() >= deadline:
-            break
-        if not raw:
-            if data or event or response.length:
+class _Response(Protocol):
+    status: int
+    content_type: str
+
+    def stream(self) -> Iterator[bytes]: ...
+
+
+Transport = Callable[[str, str, dict | None, dict[str, str], bool], _Response]
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("OpenCode deadline exceeded")
+    return remaining
+
+
+class _DeadlineReader(RawIOBase):
+    def __init__(self, source, sock, deadline: float):
+        self._source = source
+        self._socket = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        self._socket.settimeout(_remaining(self._deadline))
+        size = self._source.readinto(buffer)
+        _remaining(self._deadline)
+        return size
+
+    def close(self) -> None:
+        try:
+            self._source.close()
+        finally:
+            super().close()
+
+
+def _http_chunks(response: HTTPResponse) -> Iterator[bytes]:
+    while chunk := response.read1(65536):
+        yield chunk
+    if response.length:
+        raise IncompleteRead(b"", response.length)
+
+
+def _lines(chunks: Iterator[bytes], deadline: float) -> Iterator[bytes]:
+    pending = b""
+    while True:
+        _remaining(deadline)
+        chunk = next(chunks, None)
+        _remaining(deadline)
+        if chunk is None:
+            if pending:
                 raise OpenCodeError("Incomplete OpenCode event stream")
             return
+        *lines, pending = (pending + chunk).split(b"\n")
+        yield from lines
+
+
+def _sse_events(chunks: Iterator[bytes], deadline: float) -> Iterator[dict]:
+    event = ""
+    data: list[str] = []
+    for raw in _lines(chunks, deadline):
         line = raw.decode("utf-8").rstrip("\r\n")
         if not line:
             if event in {"error", "effect/http-api/stream/failure"}:
@@ -48,23 +103,32 @@ def _sse_events(response: HTTPResponse) -> Iterator[dict]:
                 event = value
             elif field == "data":
                 data.append(value)
-    raise OpenCodeError("OpenCode log deadline exceeded")
+    if event or data:
+        raise OpenCodeError("Incomplete OpenCode event stream")
 
 
 class OpenCodeClient:
-    def __init__(self, base_url: str, session_id: str, password: str | None):
-        parts = urlsplit(base_url)
+    def __init__(self, base_url: str, session_id: str, password: str | None, *, transport: Transport | None = None):
+        self._transport = transport
+        error = "OpenCode requires an HTTP(S) base URL with a valid port and without credentials, query or fragment"
+        try:
+            parts = urlsplit(base_url)
+            port = parts.port
+        except ValueError:
+            raise ValueError(error) from None
         if (
             parts.scheme not in {"http", "https"}
             or not parts.hostname
             or parts.username is not None
-            or parts.query
-            or parts.fragment
+            or port == 0
+            or "?" in base_url
+            or "#" in base_url
+            or any(char.isspace() or ord(char) < 32 for char in base_url)
         ):
-            raise ValueError("OpenCode requires an HTTP(S) base URL without credentials, query or fragment")
+            raise ValueError(error)
         self._connection = HTTPSConnection if parts.scheme == "https" else HTTPConnection
         self._host = parts.hostname
-        self._port = parts.port
+        self._port = port
         self._session = session_id
         prefix = parts.path.rstrip("/")
         session_path = f"/session/{quote(session_id, safe='')}"
@@ -76,36 +140,76 @@ class OpenCodeClient:
             self._authorization = f"Basic {token}"
 
     @contextmanager
-    def _request(self, method: str, path: str, body: dict | None = None, *, stream: bool = False) -> Iterator[HTTPResponse]:
+    def _request(
+        self, method: str, path: str, deadline: float, body: dict | None = None, *, stream: bool = False
+    ) -> Iterator[Iterator[bytes]]:
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
         if self._authorization is not None:
             headers["Authorization"] = self._authorization
-        payload = None
         if body is not None:
-            payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
-        connection = self._connection(self._host, self._port, timeout=_TIMEOUT)
         try:
-            connection.request(method, path, body=payload, headers=headers)
-            with connection.getresponse() as response:
-                if not 200 <= response.status < 300:
-                    raise OpenCodeError(f"OpenCode returned HTTP {response.status}")
-                if stream and response.headers.get_content_type() != "text/event-stream":
-                    raise OpenCodeError("Expected an OpenCode event stream")
-                yield response
+            _remaining(deadline)
+            if self._transport is not None:
+                response = self._transport(method, path, body, headers, stream)
+                _remaining(deadline)
+                self._check_response(response.status, response.content_type, stream)
+                yield response.stream() if stream else iter(())
+            else:
+                with self._http_request(method, path, body, headers, stream, deadline) as chunks:
+                    yield chunks
+            _remaining(deadline)
         except (OSError, HTTPException):
             raise OpenCodeError("OpenCode HTTP request failed") from None
+
+    @staticmethod
+    def _check_response(status: int, content_type: str, stream: bool) -> None:
+        if not 200 <= status < 300:
+            raise OpenCodeError(f"OpenCode returned HTTP {status}")
+        if stream and content_type != "text/event-stream":
+            raise OpenCodeError("Expected an OpenCode event stream")
+
+    @contextmanager
+    def _http_request(self, method, path, body, headers, stream, deadline) -> Iterator[Iterator[bytes]]:
+        connection = self._connection(self._host, self._port, timeout=_remaining(deadline))
+
+        def connect(address, timeout, source_address):
+            sock = create_connection(address, _remaining(deadline), source_address)
+            try:
+                sock.settimeout(_remaining(deadline))
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+
+        def response_factory(sock, *args, **kwargs):
+            response = HTTPResponse(sock, *args, **kwargs)
+            response.fp.close()
+            response.fp = BufferedReader(_DeadlineReader(sock.makefile("rb", buffering=0), sock, deadline))
+            return response
+
+        connection._create_connection = connect
+        connection.response_class = response_factory
+        try:
+            connection.connect()
+            connection.sock.settimeout(_remaining(deadline))
+            payload = None if body is None else json.dumps(body).encode()
+            connection.request(method, path, body=payload, headers=headers)
+            with connection.getresponse() as response:
+                _remaining(deadline)
+                self._check_response(response.status, response.headers.get_content_type(), stream)
+                yield _http_chunks(response) if stream else iter(())
         finally:
             connection.close()
 
-    def _submit(self, text: str, inbox_id: str, metadata: dict, *, resume: bool) -> None:
+    def _submit(self, text: str, inbox_id: str, metadata: dict, deadline: float, *, resume: bool) -> None:
         body = {"id": inbox_id, "text": text, "metadata": metadata, "delivery": "queue", "resume": resume}
-        with self._request("POST", self._synthetic, body):
+        with self._request("POST", self._synthetic, deadline, body):
             pass
 
-    def _log(self, query: str) -> Iterator[tuple[int, str, dict]]:
-        with self._request("GET", f"{self._experimental}/log?{query}", stream=True) as response:
-            for event in _sse_events(response):
+    def _log(self, query: str, deadline: float) -> Iterator[tuple[int, str, dict]]:
+        with self._request("GET", f"{self._experimental}/log?{query}", deadline, stream=True) as chunks:
+            for event in _sse_events(chunks, deadline):
                 kind = event["type"]
                 durable = event.get("durable")
                 if durable is None and kind not in {_DELIVERED, _ENQUEUED, _STARTED, _SUCCEEDED, _TEXT, *_FAILED}:
@@ -113,15 +217,21 @@ class OpenCodeClient:
                 if not isinstance(durable, dict):
                     raise OpenCodeError("Missing OpenCode durable sequence")
                 seq, data = durable.get("seq"), event.get("data")
-                if type(seq) is not int or seq < 0 or not isinstance(data, dict) or data.get("sessionID") != self._session:
+                if (
+                    type(seq) is not int
+                    or seq < 0
+                    or not isinstance(data, dict)
+                    or durable.get("aggregateID") != self._session
+                    or data.get("sessionID") != self._session
+                ):
                     raise OpenCodeError("Invalid OpenCode durable event")
                 if kind in {_DELIVERED, _ENQUEUED} and not isinstance(data.get("inboxID"), str):
                     raise OpenCodeError("Missing OpenCode inbox ID")
                 yield seq, kind, data
 
-    def _snapshot(self) -> tuple[int, set[str]]:
+    def _snapshot(self, deadline: float) -> tuple[int, set[str]]:
         watermark, known_inbox = 0, set()
-        for seq, kind, data in self._log("follow=false"):
+        for seq, kind, data in self._log("follow=false", deadline):
             if seq <= watermark:
                 raise OpenCodeError("Invalid OpenCode event order")
             watermark = seq
@@ -129,12 +239,12 @@ class OpenCodeClient:
                 known_inbox.add(data["inboxID"])
         return watermark, known_inbox
 
-    def _reply(self, watermark: int, known_inbox: set[str], inbox_id: str) -> str | None:
-        matched = started = False
+    def _reply(self, watermark: int, known_inbox: set[str], inbox_id: str, deadline: float) -> str | None:
+        matched = started = completed = False
         texts: list[str] = []
         parts: set[tuple[str, int]] = set()
         previous = watermark
-        events = self._log(f"after={watermark}&follow=true")
+        events = self._log(f"after={watermark}&follow=true", deadline)
         try:
             for seq, kind, data in events:
                 if seq <= previous:
@@ -146,24 +256,25 @@ class OpenCodeClient:
                         if matched:
                             return None
                         matched = True
-                    elif current not in known_inbox:
+                    elif not completed and (matched or current not in known_inbox):
                         return None
                 elif kind in _FAILED:
                     return None
                 elif kind == _STARTED:
-                    if matched and (started or texts):
+                    if not matched or started:
                         return None
                     started = True
                 elif kind == _SUCCEEDED:
-                    if matched:
-                        reply = "\n\n".join(texts)
-                        return reply if reply.strip() else None
-                    started = False
+                    if not started or not texts or completed:
+                        return None
+                    completed = True
                 elif kind == _TEXT:
                     message, ordinal, text = data.get("assistantMessageID"), data.get("ordinal"), data.get("text")
                     if not isinstance(message, str) or type(ordinal) is not int or ordinal < 0 or not isinstance(text, str):
                         return None
                     if matched:
+                        if not started or completed:
+                            return None
                         key = (message, ordinal)
                         if key in parts:
                             return None
@@ -171,20 +282,22 @@ class OpenCodeClient:
                         texts.append(text)
         finally:
             events.close()
-        return None
+        reply = "\n\n".join(texts)
+        return reply if completed and reply.strip() else None
 
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
-        self._submit(text, f"msg_{operation_id}", metadata, resume=False)
+        self._submit(text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
 
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
         inbox_id = f"msg_{operation_id}"
+        deadline = monotonic() + _TIMEOUT
         try:
-            watermark, known_inbox = self._snapshot()
-            self._submit(text, inbox_id, metadata, resume=True)
-            reply = self._reply(watermark, known_inbox, inbox_id)
+            watermark, known_inbox = self._snapshot(deadline)
+            self._submit(text, inbox_id, metadata, deadline, resume=True)
+            reply = self._reply(watermark, known_inbox, inbox_id, deadline)
             if reply is None:
                 return None
-            with self._request("POST", f"{self._experimental}/wait"):
+            with self._request("POST", f"{self._experimental}/wait", deadline):
                 return reply
         except (OpenCodeError, ValueError, TypeError):
             return None
