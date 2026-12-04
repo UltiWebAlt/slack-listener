@@ -1,15 +1,21 @@
 import json
+import socket
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from io import BufferedReader, RawIOBase
-from socket import create_connection
-from time import monotonic
+from queue import Empty, Queue
+from threading import BoundedSemaphore, Thread
+from time import monotonic, sleep
 from typing import Protocol
 from urllib.parse import quote, urlsplit
 
 _TIMEOUT = 30.0
+_LOG_ATTEMPTS = 3
+_LOG_RETRY_DELAY = 0.1
+_DNS_SLOTS = BoundedSemaphore(4)
+_UNFINISHED = object()
 _DELIVERED = "session.inbox.delivered"
 _ENQUEUED = "session.inbox.enqueued"
 _STARTED = "session.execution.started"
@@ -37,6 +43,48 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise TimeoutError("OpenCode deadline exceeded")
     return remaining
+
+
+def _resolve(host: str, port: int, deadline: float) -> list:
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise TimeoutError("OpenCode resolution limit reached")
+    outcome: Queue = Queue(maxsize=1)
+
+    def resolve() -> None:
+        try:
+            outcome.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except (OSError, UnicodeError) as error:
+            outcome.put(error)
+        finally:
+            _DNS_SLOTS.release()
+
+    timeout = _remaining(deadline)
+    Thread(target=resolve, daemon=True).start()
+    try:
+        result = outcome.get(timeout=timeout)
+    except Empty:
+        raise TimeoutError("OpenCode deadline exceeded") from None
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _connect(host: str, port: int, deadline: float):
+    attempts = _resolve(host, port, deadline)
+    error = OSError("OpenCode has no addresses")
+    for family, kind, proto, _, address in attempts:
+        _remaining(deadline)
+        sock = socket.socket(family, kind, proto)
+        try:
+            sock.settimeout(_remaining(deadline))
+            sock.connect(address)
+            sock.settimeout(_remaining(deadline))
+        except OSError as failure:
+            sock.close()
+            error = failure
+            continue
+        return sock
+    raise error
 
 
 class _DeadlineReader(RawIOBase):
@@ -174,13 +222,7 @@ class OpenCodeClient:
         connection = self._connection(self._host, self._port, timeout=_remaining(deadline))
 
         def connect(address, timeout, source_address):
-            sock = create_connection(address, _remaining(deadline), source_address)
-            try:
-                sock.settimeout(_remaining(deadline))
-                return sock
-            except BaseException:
-                sock.close()
-                raise
+            return _connect(self._host, self._port, deadline)
 
         def response_factory(sock, *args, **kwargs):
             response = HTTPResponse(sock, *args, **kwargs)
@@ -188,11 +230,19 @@ class OpenCodeClient:
             response.fp = BufferedReader(_DeadlineReader(sock.makefile("rb", buffering=0), sock, deadline))
             return response
 
+        send = connection.send
+
+        def send_with_deadline(data):
+            connection.sock.settimeout(_remaining(deadline))
+            send(data)
+            _remaining(deadline)
+
         connection._create_connection = connect
         connection.response_class = response_factory
+        connection.send = send_with_deadline
         try:
             connection.connect()
-            connection.sock.settimeout(_remaining(deadline))
+            _remaining(deadline)
             payload = None if body is None else json.dumps(body).encode()
             connection.request(method, path, body=payload, headers=headers)
             with connection.getresponse() as response:
@@ -244,7 +294,7 @@ class OpenCodeClient:
         texts: list[str] = []
         parts: set[tuple[str, int]] = set()
         previous = watermark
-        events = self._log(f"after={watermark}&follow=true", deadline)
+        events = self._log(f"after={watermark}&follow=false", deadline)
         try:
             for seq, kind, data in events:
                 if seq <= previous:
@@ -256,7 +306,7 @@ class OpenCodeClient:
                         if matched:
                             return None
                         matched = True
-                    elif not completed and (matched or current not in known_inbox):
+                    elif matched or current not in known_inbox:
                         return None
                 elif kind in _FAILED:
                     return None
@@ -282,8 +332,10 @@ class OpenCodeClient:
                         texts.append(text)
         finally:
             events.close()
+        if not completed:
+            return _UNFINISHED
         reply = "\n\n".join(texts)
-        return reply if completed and reply.strip() else None
+        return reply if reply.strip() else None
 
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
         self._submit(text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
@@ -294,10 +346,14 @@ class OpenCodeClient:
         try:
             watermark, known_inbox = self._snapshot(deadline)
             self._submit(text, inbox_id, metadata, deadline, resume=True)
-            reply = self._reply(watermark, known_inbox, inbox_id, deadline)
-            if reply is None:
-                return None
             with self._request("POST", f"{self._experimental}/wait", deadline):
-                return reply
+                pass
+            for attempt in range(_LOG_ATTEMPTS):
+                reply = self._reply(watermark, known_inbox, inbox_id, deadline)
+                if reply is not _UNFINISHED:
+                    return reply
+                if attempt + 1 < _LOG_ATTEMPTS:
+                    sleep(min(_LOG_RETRY_DELAY, _remaining(deadline)))
         except (OpenCodeError, ValueError, TypeError):
-            return None
+            pass
+        return None

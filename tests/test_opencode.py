@@ -94,14 +94,14 @@ class OpenCodeClientTests(unittest.TestCase):
             [
                 log(backlog(8)),
                 ACCEPTED,
-                log(delivered(9), durable(10, "execution.started"), text(11), durable(12, "execution.succeeded")),
                 IDLE,
+                log(delivered(9), durable(10, "execution.started"), text(11), durable(12, "execution.succeeded")),
             ]
         )
         self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
         self.assertEqual(
             [call["path"] for call in self.transport.calls],
-            [LOG + "?follow=false", SYNTHETIC, LOG + "?after=8&follow=true", WAIT],
+            [LOG + "?follow=false", SYNTHETIC, WAIT, LOG + "?after=8&follow=false"],
         )
         self.assertTrue(self.transport.calls[1]["body"]["resume"])
 
@@ -125,10 +125,10 @@ class OpenCodeClientTests(unittest.TestCase):
             [error],
             [log(), error],
             [log(), ACCEPTED, error],
-            [log(), ACCEPTED, log(*PROOF), error],
-            [log(), ACCEPTED, ACCEPTED],
-            [log(), ACCEPTED, (200, "text/event-stream", b"data: broken\n\n")],
-            [log(), ACCEPTED, (200, "text/event-stream", sse(*PROOF)[:-2])],
+            [log(), ACCEPTED, IDLE, error],
+            [log(), ACCEPTED, IDLE, ACCEPTED],
+            [log(), ACCEPTED, IDLE, (200, "text/event-stream", b"data: broken\n\n")],
+            [log(), ACCEPTED, IDLE, (200, "text/event-stream", sse(*PROOF)[:-2])],
         ):
             with self.subTest(length=len(responses)):
                 client = self.make(responses)
@@ -145,8 +145,8 @@ class OpenCodeClientTests(unittest.TestCase):
                     [
                         log(backlog(1)),
                         ACCEPTED,
-                        log(*deliveries, durable(4, "execution.started"), text(5), durable(6, "execution.succeeded")),
                         IDLE,
+                        log(*deliveries, durable(4, "execution.started"), text(5), durable(6, "execution.succeeded")),
                     ]
                 )
                 self.assertEqual(client.run("wake", OPERATION, {}), expected)
@@ -191,9 +191,9 @@ class OpenCodeClientTests(unittest.TestCase):
             },
         }.items():
             with self.subTest(case=case):
-                client = self.make([log(), ACCEPTED, log(*events), IDLE])
+                client = self.make([log(), ACCEPTED, IDLE, log(*events)])
                 self.assertIsNone(client.run("wake", OPERATION, {}))
-                self.assertEqual(len(self.transport.calls), 3)
+                self.assertEqual(len(self.transport.calls), 4)
 
     def test_durable_identity_is_required_in_both_reads(self):
         for phase in ("snapshot", "follow"):
@@ -205,18 +205,18 @@ class OpenCodeClientTests(unittest.TestCase):
                     else:
                         event["durable"][field] = value
                     responses = (
-                        [log(event), ACCEPTED, log(*PROOF), IDLE]
+                        [log(event), ACCEPTED, IDLE, log(*PROOF)]
                         if phase == "snapshot"
-                        else [log(), ACCEPTED, log(event, *PROOF[1:]), IDLE]
+                        else [log(), ACCEPTED, IDLE, log(event, *PROOF[1:])]
                     )
                     client = self.make(responses)
                     self.assertIsNone(client.run("wake", OPERATION, {}))
-                    self.assertEqual(len(self.transport.calls), 1 if phase == "snapshot" else 3)
+                    self.assertEqual(len(self.transport.calls), 1 if phase == "snapshot" else 4)
 
     def test_duplicate_sequences_are_rejected_in_both_reads(self):
         for responses in (
             [log(backlog(1), backlog(1))],
-            [log(), ACCEPTED, log(PROOF[0], *PROOF, durable(5, "execution.succeeded"))],
+            [log(), ACCEPTED, IDLE, log(PROOF[0], *PROOF, durable(5, "execution.succeeded"))],
         ):
             with self.subTest(phases=len(responses)):
                 client = self.make(responses)
@@ -240,14 +240,14 @@ class OpenCodeClientTests(unittest.TestCase):
 
     def check_deadline_phase(self, phase):
         now = 0.0
-        transport = Transport([log(), ACCEPTED, log(*PROOF), IDLE])
+        transport = Transport([log(), ACCEPTED, IDLE, log(*PROOF)])
 
         def delayed_transport(method, path, body, headers, stream):
             nonlocal now
             response = transport(method, path, body, headers, stream)
-            if (phase == "snapshot headers" and path.endswith("follow=false")) or (phase == "wait headers" and path == WAIT):
+            if (phase == "snapshot headers" and path == LOG + "?follow=false") or (phase == "wait headers" and path == WAIT):
                 now = 31.0
-            if phase == "follow body" and path.endswith("follow=true"):
+            if phase == "follow body" and path == LOG + "?after=0&follow=false":
 
                 def chunks():
                     nonlocal now
@@ -260,7 +260,7 @@ class OpenCodeClientTests(unittest.TestCase):
         client = OpenCodeClient("http://bridge.invalid", SESSION, None, transport=delayed_transport)
         with patch("bridge.opencode.monotonic", side_effect=lambda: now):
             self.assertIsNone(client.run("wake", OPERATION, {}))
-        self.assertEqual(len(transport.calls), {"snapshot headers": 1, "follow body": 3, "wait headers": 4}[phase])
+        self.assertEqual(len(transport.calls), {"snapshot headers": 1, "follow body": 4, "wait headers": 3}[phase])
 
     def test_http_reads_rearm_the_socket_even_within_headers(self):
         from io import BytesIO
@@ -282,3 +282,112 @@ class OpenCodeClientTests(unittest.TestCase):
             with patch("bridge.opencode.HTTPConnection.connect", lambda connection: setattr(connection, "sock", sock)):
                 self.assertIsNone(client.run("wake", OPERATION, {}))
         self.assertEqual(timeouts[-3:], [30, 19, 8])
+
+    def test_early_idle_retries_only_a_valid_unfinished_prefix(self):
+        client = self.make([log(), ACCEPTED, IDLE, log(*PROOF[:3]), log(*PROOF)])
+        self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
+        self.assertEqual([c["path"] for c in self.transport.calls[-2:]], [LOG + "?after=0&follow=false"] * 2)
+
+    def test_early_idle_retries_are_bounded(self):
+        client = self.make([log(), ACCEPTED, IDLE, log(), log(), log()])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+        self.assertEqual(len(self.transport.calls), 6)
+
+    def test_address_attempts_share_deadline(self):
+        import socket
+
+        now = 0.0
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (f"192.0.2.{i}", 80)) for i in (1, 2, 3)]
+        first, second = MagicMock(), MagicMock()
+
+        def fail_connect(address):
+            nonlocal now
+            now += 20
+            raise OSError("fixture refusal")
+
+        first.connect.side_effect = second.connect.side_effect = fail_connect
+        with (
+            patch("bridge.opencode.monotonic", side_effect=lambda: now),
+            patch("socket.getaddrinfo", return_value=addresses),
+            patch("socket.socket", side_effect=[first, second]) as factory,
+        ):
+            self.assertIsNone(OpenCodeClient("http://bridge.invalid", SESSION, None).run("wake", OPERATION, {}))
+        self.assertEqual(factory.call_count, 2)
+        first.settimeout.assert_called_once_with(30)
+        second.settimeout.assert_called_once_with(10)
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
+    def test_late_dns_cannot_open_a_socket(self):
+        from threading import Event
+
+        entered, release, returned = Event(), Event(), Event()
+
+        def resolve(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            returned.set()
+            return [(2, 1, 0, "", ("192.0.2.1", 80))]
+
+        with (
+            patch("bridge.opencode._TIMEOUT", 0.1),
+            patch("socket.getaddrinfo", side_effect=resolve),
+            patch("socket.socket") as factory,
+        ):
+            try:
+                self.assertIsNone(OpenCodeClient("http://bridge.invalid", SESSION, None).run("wake", OPERATION, {}))
+                self.assertTrue(entered.is_set())
+                self.assertFalse(returned.is_set())
+            finally:
+                release.set()
+            self.assertTrue(returned.wait(1))
+            factory.assert_not_called()
+
+    def test_body_write_cannot_start_after_headers_exhaust_deadline(self):
+        now = 0.0
+        sock = MagicMock()
+
+        def send_headers(data):
+            nonlocal now
+            now = 31.0
+
+        sock.sendall.side_effect = send_headers
+        with (
+            patch("bridge.opencode.monotonic", side_effect=lambda: now),
+            patch("bridge.opencode.HTTPConnection.connect", lambda connection: setattr(connection, "sock", sock)),
+        ):
+            from bridge.opencode import OpenCodeError
+
+            with self.assertRaises(OpenCodeError):
+                OpenCodeClient("http://bridge.invalid", SESSION, None).queue("note", OPERATION, {})
+        self.assertEqual(sock.sendall.call_count, 1)
+        sock.close.assert_called_once()
+
+    def test_competing_input_after_success_in_the_finite_response_rejects(self):
+        client = self.make([log(), ACCEPTED, IDLE, log(*PROOF, delivered(5, "msg_competing"))])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+        self.assertEqual(len(self.transport.calls), 4)
+
+    def test_retry_does_not_start_another_request_at_the_deadline(self):
+        now = 0.0
+        transport = Transport([log(), ACCEPTED, IDLE, log()])
+
+        def delayed_close(method, path, body, headers, stream):
+            nonlocal now
+            response = transport(method, path, body, headers, stream)
+            if path == LOG + "?after=0&follow=false":
+                now = 29.95
+            return response
+
+        def advance(delay):
+            nonlocal now
+            now += delay
+
+        client = OpenCodeClient("http://bridge.invalid", SESSION, None, transport=delayed_close)
+        with (
+            patch("bridge.opencode.monotonic", side_effect=lambda: now),
+            patch("bridge.opencode.sleep", side_effect=advance) as pause,
+        ):
+            self.assertIsNone(client.run("wake", OPERATION, {}))
+        self.assertAlmostEqual(pause.call_args.args[0], 0.05)
+        self.assertEqual(len(transport.calls), 4)
