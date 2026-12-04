@@ -14,6 +14,7 @@ dev = [
 
 [tool.setuptools]
 py-modules = ["app"]
+packages = ["bridge"]
 
 [tool.ruff]
 line-length = 125

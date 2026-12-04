@@ -37,3 +37,7 @@ logs/
 *.db
 .pytype/
 .idea/
+
+# local Slack bridge config and state
+/bridge.toml
+/.bridge/
