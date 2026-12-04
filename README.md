@@ -128,6 +128,10 @@ pip install -e ".[dev]"
 
 ## Development
 
+### Channel access
+
+The manifest keeps the public `message.channels` subscription. To use a private channel, invite the app and add the `groups:history` bot scope plus the `message.groups` bot event in the Slack app configuration. The bridge does not request private-channel access by default.
+
 ### Starting the app
 
 #### Slack CLI
