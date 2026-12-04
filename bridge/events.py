@@ -56,7 +56,7 @@ def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str)
     if not _nonblank(root_ts):
         return None
 
-    if actor == "owner" and text.strip() == "continue":
+    if actor == "owner" and text == "continue":
         intent = "continue"
     elif self_user_id and f"<@{self_user_id}>" in text:
         intent = "wake"

@@ -44,7 +44,9 @@ class EventTests(unittest.TestCase):
             ("owner plain", {}, {}, ("owner", "queue")),
             ("owner mention", {"text": " <@USELF> "}, {}, ("owner", "wake")),
             ("owner request", {"text": "<@USELF> please review"}, {}, ("owner", "wake")),
-            ("owner continue", {"text": " \ncontinue "}, {}, ("owner", "continue")),
+            ("owner continue", {"text": "continue"}, {}, ("owner", "continue")),
+            ("owner leading whitespace", {"text": " \ncontinue"}, {}, ("owner", "queue")),
+            ("owner trailing whitespace", {"text": "continue\t "}, {}, ("owner", "queue")),
             ("owner not exact", {"text": "continue please"}, {}, ("owner", "queue")),
             ("case sensitive", {"text": "Continue"}, {}, ("owner", "queue")),
             ("different token", {"text": "<@USELF2> <@BSELF>"}, {}, ("owner", "queue")),
@@ -166,6 +168,20 @@ control_socket = ".bridge/control.sock"
                     path.write_text(self.valid + cap + "\n", encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "max_bot_turns"):
                         load_config(path)
+
+    def test_config_rejects_url_credentials_without_echoing_input(self):
+        username = "synthetic-test-user"
+        password = "synthetic-test-password"
+        url = f"https://{username}:{password}@example.invalid"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "bridge.toml"
+            path.write_text(self.valid.replace("http://127.0.0.1:4096", url) + "max_bot_turns = 2\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as error:
+                load_config(path)
+
+        message = str(error.exception)
+        self.assertTrue("opencode_url" in message, "validation error did not identify opencode_url")
+        self.assertFalse(any(value in message for value in (url, username, password)), "validation error echoed URL input")
 
     def test_config_rejects_invalid_fields(self):
         cases = (
