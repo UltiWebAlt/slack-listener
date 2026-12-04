@@ -96,7 +96,7 @@ If the socket is unavailable or the request fails, the command shows an error to
 
 - A run without a provable completion posts nothing to Slack.
 - An ambiguous Slack post is not retried automatically. If the post fails, the turn stays spent and the owner sees no Slack notice; the run is not repeated.
-- `/continue` from the TUI times out after a few seconds while another run holds the orchestration lock. The toast reports the timeout and no run is started; retry once the run finishes.
+- `/continue` from the TUI times out after a few seconds. If another run holds the orchestration lock, the command starts nothing and the toast says so; retry once the run finishes. A timeout is not proof that nothing happened: the command may have already passed the lock, so check the thread before retrying.
 - A paused thread selection is never guessed. Multiple candidates are listed by exact thread ID.
 - Invalid local control requests do nothing.
 - If the control socket cannot be created safely, the bridge does not start the control server.
