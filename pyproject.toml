@@ -1,0 +1,23 @@
+[project]
+name = "slack-agent"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = [
+    "slack-bolt==1.30.0",
+    "slack-cli-hooks<1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff==0.17.6",
+]
+
+[tool.setuptools]
+py-modules = ["app"]
+
+[tool.ruff]
+line-length = 125
+exclude = [".venv", "venv"]
+
+[tool.ruff.format]
+quote-style = "double"
