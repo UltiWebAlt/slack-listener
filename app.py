@@ -27,6 +27,7 @@ def build_app(
     config: BridgeConfig,
     *,
     app_factory: Callable[..., Any] | None = None,
+    client_factory: Callable[[str | None], Any] | None = None,
     bridge_builder: Callable[[Any, BridgeConfig], Bridge] | None = None,
 ) -> tuple[Any, Bridge]:
     created: dict[str, Bridge] = {}
@@ -37,7 +38,7 @@ def build_app(
         created["bridge"] = bridge
         return bridge
 
-    app = create_app(factory, app_factory=app_factory)
+    app = create_app(factory, app_factory=app_factory, client_factory=client_factory)
     return app, created["bridge"]
 
 

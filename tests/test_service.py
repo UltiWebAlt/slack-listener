@@ -1,11 +1,14 @@
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from types import ModuleType
+from unittest.mock import patch
 
 from bridge.config import BridgeConfig
-from bridge.service import Bridge, create_app, slack_post_reply
+from bridge.service import Bridge, _slack_web_client, create_app, slack_post_reply
 from bridge.state import Decision, State, StateScopeError
 
 CFG = BridgeConfig(
@@ -117,8 +120,9 @@ class FakePost:
 
 
 class FakeApp:
-    def __init__(self, token=None):
+    def __init__(self, token=None, client=None):
         self.token = token
+        self.client = client
         self.listeners = []
 
     def message(self, *args, **kwargs):
@@ -313,13 +317,39 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(client.runs), 2)
 
 
+class FakeWebClient:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.retry_handlers = kwargs["retry_handlers"]
+        self.posts = []
+
+    def chat_postMessage(self, **kwargs):
+        self.posts.append(kwargs)
+
+
 class AppWiringTests(unittest.TestCase):
     def test_create_app_registers_exactly_one_message_listener(self):
         bridge = RecordingBridge()
-        app = create_app(lambda app: bridge, app_factory=FakeApp)
+        app = create_app(lambda app: bridge, app_factory=FakeApp, client_factory=lambda token: object())
         self.assertEqual(len(app.listeners), 1)
         app.listeners[0]({"type": "event_callback"}, None)
         self.assertEqual(bridge.handled, [{"type": "event_callback"}])
+
+    def test_create_app_injects_one_client_for_the_app_and_posting(self):
+        client = object()
+        bridge = RecordingBridge()
+        app = create_app(lambda app: bridge, app_factory=FakeApp, client_factory=lambda token: client)
+        self.assertIs(app.client, client)
+
+    def test_created_client_disables_retries_and_posts_once(self):
+        module = ModuleType("slack_sdk")
+        module.WebClient = FakeWebClient
+        with patch.dict(sys.modules, {"slack_sdk": module}):
+            client = _slack_web_client("placeholder")
+        self.assertEqual(client.kwargs["token"], "placeholder")
+        self.assertEqual(client.retry_handlers, [])
+        slack_post_reply(client)("CTEST", "1.000001", "hello")
+        self.assertEqual(len(client.posts), 1)
 
     def test_slack_post_disables_expansion_and_unfurls(self):
         client = FakeSlackClient()

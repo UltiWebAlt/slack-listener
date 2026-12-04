@@ -33,6 +33,7 @@ class State:
             raise ValueError("max_bot_turns must be a positive integer")
         self._path = path
         self._max_bot_turns = max_bot_turns
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self._transaction(initialize=True) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS claims (

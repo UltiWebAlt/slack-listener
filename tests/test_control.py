@@ -188,8 +188,9 @@ class ControlServerTests(unittest.TestCase):
 
 
 class FakeApp:
-    def __init__(self, token=None):
+    def __init__(self, token=None, client=None):
         self.token = token
+        self.client = client
         self.listeners = []
 
     def message(self, *args, **kwargs):
@@ -214,7 +215,12 @@ class RecordingBridge:
 class ControlWiringTests(unittest.TestCase):
     def test_build_app_returns_the_bridge_the_slack_listener_uses(self):
         bridge = RecordingBridge()
-        app, captured = build_app(object(), app_factory=FakeApp, bridge_builder=lambda app, config: bridge)
+        app, captured = build_app(
+            object(),
+            app_factory=FakeApp,
+            client_factory=lambda token: object(),
+            bridge_builder=lambda app, config: bridge,
+        )
         self.assertIs(captured, bridge)
         app.listeners[0]({"type": "event_callback"}, None)
         self.assertEqual(bridge.handled, [{"type": "event_callback"}])

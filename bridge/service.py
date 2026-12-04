@@ -121,12 +121,24 @@ class Bridge:
         return {"channel": self._config.channel_id, "thread_ts": root_ts}
 
 
-def create_app(bridge_factory: Callable[[Any], Bridge], *, app_factory: Callable[..., Any] | None = None) -> Any:
+def _slack_web_client(token: str | None) -> Any:
+    from slack_sdk import WebClient
+
+    return WebClient(token=token, retry_handlers=[])
+
+
+def create_app(
+    bridge_factory: Callable[[Any], Bridge],
+    *,
+    app_factory: Callable[..., Any] | None = None,
+    client_factory: Callable[[str | None], Any] | None = None,
+) -> Any:
     if app_factory is None:
         from slack_bolt import App
 
         app_factory = App
-    app = app_factory(token=os.environ.get("SLACK_BOT_TOKEN"))
+    client = (client_factory or _slack_web_client)(os.environ.get("SLACK_BOT_TOKEN"))
+    app = app_factory(token=os.environ.get("SLACK_BOT_TOKEN"), client=client)
     bridge = bridge_factory(app)
 
     def listener(body, logger):

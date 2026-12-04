@@ -1,3 +1,4 @@
+import stat
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, fields
@@ -204,6 +205,17 @@ class StateTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(StateScopeError):
                 reopened.bind(*changed)
         State(self.path, 10).bind(*scope)
+
+    def test_creates_missing_parent_directory_with_owner_only_mode(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        parent = Path(directory.name) / "nested" / "state"
+        path = parent / "bridge.sqlite3"
+        state = State(path, 2)
+        self.assertTrue(parent.is_dir())
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+        state.bind("T1", "C1", "session1")
+        self.assertEqual(state.continue_thread(None).kind, "none")
 
     def test_decision_has_only_the_required_fields_and_is_frozen(self):
         decision = State(self.path, 1).claim(self.event())
