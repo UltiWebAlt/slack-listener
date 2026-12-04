@@ -1,164 +1,130 @@
-# Bolt for Python Blank Template
+# Slack–OpenCode bridge
 
-This is a blank [Bolt for Python](https://docs.slack.dev/tools/bolt-python/) template app used to start building new Slack apps.
+This Bolt for Python app connects one Slack channel to one dedicated OpenCode session. Ordinary channel text becomes silent OpenCode inbox input. Explicit mentions start bounded, threaded runs. The channel owner can resume a paused thread from Slack or from the OpenCode TUI.
+
+## Behavior
+
+- Ordinary new text from the owner or the configured ChatGPT bot is queued to the dedicated session with `resume: false`. The bridge posts no reply and adds no reaction.
+- An explicit `@OpenCode` mention from the owner or the configured ChatGPT bot starts a run. The bridge posts one reply in the originating Slack thread; a top-level mention starts its own thread.
+- The bridge escapes Slack control markup in model output. Only the bridge can append the configured ChatGPT mention, and only while the thread still has a turn available.
+- A plain composer message in OpenCode is ordinary agent input. It is not a control command.
 
 ## Setup
 
-Before getting started, make sure you have a development workspace where you have permissions to install apps. If you don't have one setup, go ahead and [create one](https://slack.com/create).
+1. Create the Slack app from `manifest.json`, install it to the workspace, and invite it to the channel.
+2. Copy the example configuration:
 
-### Developer Program
+   ```sh
+   cp bridge.toml.example bridge.toml
+   ```
 
-Join the [Slack Developer Program](https://api.slack.com/developer-program) for exclusive access to sandbox environments for building and testing your apps, tooling, and resources created to help you build and grow.
+3. Replace every `replace-with-*` placeholder in `bridge.toml`. The file holds Slack IDs, the dedicated OpenCode session ID, the OpenCode base URL, the state path, the control socket path, and `max_bot_turns`. Relative paths are resolved from the configuration file's directory.
+4. Set the required secrets in the process environment. Use names only in documentation and configuration; never write values into `bridge.toml`, source, tests, or logs.
+5. Start the bridge with `python3 app.py`, or with `slack run` when using the Slack CLI.
+6. Start the OpenCode server and the dedicated bridge session.
 
-### Claude Code, Codex, Cursor, and Other Coding Agents
+### Environment secrets
 
-Install the [Slack MCP and Skills Plugin](https://docs.slack.dev/ai/slack-skills-plugin/) so your coding agent can create, run, and deploy Slack apps, look up Web API methods and scopes, and build Block Kit without guessing.
+| Name | Purpose |
+| --- | --- |
+| `SLACK_BOT_TOKEN` | Bot OAuth token used by Bolt. |
+| `SLACK_APP_TOKEN` | App-level token used by Socket Mode. |
+| `OPENCODE_PASSWORD` | Optional password for the OpenCode server's Basic auth. Leave unset when the server does not require it. |
 
-`.github/workflows/agent-skills.yml` checks daily for a new [release](https://github.com/slackapi/slack-skills-plugin/releases) of the agent skills in `skills-lock.json` and opens a pull request when they change. To let it open pull requests in your own repository, turn on **Allow GitHub Actions to create and approve pull requests** in **Settings > Actions > General**.
+Optional non-secret environment variables:
 
-#### Claude Code
+| Name | Purpose |
+| --- | --- |
+| `BRIDGE_CONFIG` | Path to the bridge configuration. Defaults to `bridge.toml`. |
+| `SLACK_BRIDGE_CONTROL_SOCKET` | Socket path used by the OpenCode TUI plugin. Defaults to `.bridge/control.sock` relative to the TUI process. Set an absolute path when the bridge and TUI do not share a working directory. |
 
-Run this in a Claude Code session:
+## Dedicated isolated session
 
-```
-/plugin marketplace add slackapi/slack-skills-plugin
-/plugin install slack@slack
-```
+Use a session created only for this bridge. Do not point the bridge at a coding session or a session used by another integration.
 
-**Enable auto-updates**: `/plugin` > Marketplaces > `slack` > Enable auto-update.
+Slack input and model output are untrusted. Run the dedicated session with deny-by-default privileged tools. It must not be able to read the owner control socket, the bridge process environment or secrets, `bridge.toml`, the state database, or Slack credentials. If the agent has any capability that could bypass those boundaries, add process or user isolation around the bridge session.
 
-#### Codex
+The bridge, not the model, applies mentions and posts Slack replies. Do not give the model direct Slack access.
 
-Run this in your terminal:
+## Turn caps
 
-```sh
-codex plugin marketplace add slackapi/slack-skills-plugin
-codex plugin add slack@slack
-```
+`max_bot_turns` is a positive configured integer. The example sets it to `10`.
 
-#### Cursor
+- Each ChatGPT-triggered OpenCode run spends one turn in its thread.
+- On the last allowed turn, OpenCode may reply but the bridge does not append the ChatGPT mention.
+- Further ChatGPT mentions in that thread are queued silently; they do not run the agent or post a reply.
+- A new owner `@OpenCode` mention resets that thread's counter.
+- Raising `max_bot_turns` does not unpause threads that are already paused. The pause is persisted when the last turn is claimed. Resume a paused thread with the owner `continue` control or the TUI `/continue` command, which grants a fresh configured budget.
 
-Run this in a Cursor Agent chat:
+## Continue control
 
-```
-/add-plugin slack
-```
+Plain `continue` in Slack is the owner control. Send it as an exact message:
 
-#### Other agents
+- Inside a thread, it targets that thread.
+- At channel top level, or from OpenCode, it resumes automatically only when exactly one thread is paused.
+- When several threads are paused, the bridge asks which one and lists the exact thread IDs. It does not guess.
+- When no thread is paused, it reports that and starts no run.
+- ChatGPT cannot issue this control. A plain `continue` from ChatGPT is ordinary inbox text.
 
-Install the skills with `npx skills`, using your [agent's identifier](https://github.com/vercel-labs/skills#supported-agents):
+In the OpenCode TUI, use `/continue` or `/continue <thread_ts>`. The slash command calls the local control socket and reports the result in a toast. It never submits a prompt. Plain text in the TUI composer remains ordinary agent input.
 
-```sh
-npx skills add slackapi/slack-skills-plugin -y -a <agent>
+### Local control socket
 
-# For example, OpenCode
-npx skills add slackapi/slack-skills-plugin -y -a opencode
-```
+The control server listens on `control_socket` from `bridge.toml`. It is a private Unix socket:
 
-## Installation
+- The parent directory is created owner-only (`0700`).
+- The socket is mode `0600`.
+- A stale socket owned by the current user is replaced. A live socket, or any existing path that is not an owner-owned socket, is rejected.
+- Requests and responses are bounded, and reads and writes have timeouts.
+- The only operation is the same `continue_thread` path used by Slack.
+- Malformed JSON, wrong types, extra keys, duplicate keys, oversized input, and implausible thread IDs do nothing and return a bounded error result.
+- A bad client cannot crash the server.
 
-<details><summary><strong>Using Slack CLI</strong></summary>
+The control server uses the same `Bridge` instance and orchestration lock as the Slack listener, so a local `/continue` and a Slack-triggered run cannot overlap.
 
-Install the latest version of the Slack CLI for your operating system:
+### OpenCode TUI plugin
 
-- [Slack CLI for macOS & Linux](https://docs.slack.dev/tools/slack-cli/guides/installing-the-slack-cli-for-mac-and-linux/)
-- [Slack CLI for Windows](https://docs.slack.dev/tools/slack-cli/guides/installing-the-slack-cli-for-windows/)
+`opencode_cli/index.ts` is a local V2 TUI plugin. It registers command ID `slack-bridge.continue` with the `continue` slash command and reports outcomes through `context.ui.toast.show`. It is not installed or enabled automatically.
 
-You'll also need to log in if this is your first time using the Slack CLI.
+To use it, configure OpenCode to load the `opencode_cli` directory as a local TUI plugin, then set `SLACK_BRIDGE_CONTROL_SOCKET` if the socket is not at `.bridge/control.sock` relative to the TUI. The plugin has no package dependencies beyond the OpenCode plugin API.
 
-```sh
-slack login
-```
+If the socket is unavailable or the request fails, the command shows an error toast, returns a nonzero result from its handler, and does not fall back to a prompt.
 
-#### Initializing the project
+## Failure behavior
 
-```sh
-slack create my-bolt-python-app --template slack-samples/bolt-python-blank-template
-cd my-bolt-python-app
-```
+- A run without a provable completion posts nothing to Slack.
+- An ambiguous Slack post is not retried automatically.
+- A paused thread selection is never guessed. Multiple candidates are listed by exact thread ID.
+- Invalid local control requests do nothing.
+- If the control socket cannot be created safely, the bridge does not start the control server.
 
-After cloning, you're all set to start developing!
+## Private channels
 
-</details>
+The manifest keeps the public `message.channels` subscription and does not request private-channel access by default. To use a private channel, invite the app, then add the `groups:history` bot scope and the `message.groups` bot event in the Slack app configuration. Do not broaden the default manifest permissions unless you intend to use a private channel.
 
-<details><summary><strong>Using Terminal</strong></summary>
+## ChatGPT bot
 
-#### Create Your Slack App
-
-1. Open [https://api.slack.com/apps/new](https://api.slack.com/apps/new) and choose "From an app manifest"
-2. Choose the workspace you want to install the application to
-3. Copy the contents of [manifest.json](./manifest.json) into the text box that says `*Paste your manifest code here*` (within the JSON tab) and click *Next*
-4. Review the configuration and click *Create*
-5. Click *Install to Workspace* and *Allow* on the screen that follows. You'll then be redirected to the App Configuration dashboard.
-
-#### Environment Variables
-
-Before you can run the app, you'll need to store some environment variables.
-
-1. Open your apps configuration page from [this list](https://api.slack.com/apps), click **OAuth & Permissions** in the left hand menu, then copy the Bot User OAuth Token. You will store this in your environment as `SLACK_BOT_TOKEN`.
-2. Click **Basic Information** from the left hand menu and follow the steps in the App-Level Tokens section to create an app-level token with the `connections:write` scope. Copy this token. You will store this in your environment as `SLACK_APP_TOKEN`.
-
-```zsh
-# Replace with your app token and bot token
-export SLACK_BOT_TOKEN=<your-bot-token>
-export SLACK_APP_TOKEN=<your-app-token>
-```
-
-#### Initializing the project
-
-```sh
-git clone https://github.com/slack-samples/bolt-python-blank-template.git my-bolt-python-app
-cd my-bolt-python-app
-```
-
-#### Setup your python virtual environment
-
-```sh
-python3 -m venv .venv
-source .venv/bin/activate  # for Windows OS, .\.venv\Scripts\Activate instead should work
-```
-
-#### Install dependencies
-
-```sh
-pip install -e ".[dev]"
-```
-
-</details>
+The configured ChatGPT bot must send an explicit mention of the bridge bot for each of its turns. Plain ChatGPT text, including plain `continue`, is queued as ordinary inbox input and cannot start or resume a run. The bridge checks the configured bot ID and user ID before treating a message as a ChatGPT turn.
 
 ## Development
 
-### Channel access
-
-The manifest keeps the public `message.channels` subscription. To use a private channel, invite the app and add the `groups:history` bot scope plus the `message.groups` bot event in the Slack app configuration. The bridge does not request private-channel access by default.
-
-### Starting the app
-
-#### Slack CLI
-
 ```sh
-slack run
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 ```
 
-#### Terminal
+Run the tests and checks:
 
 ```sh
-python3 app.py
-```
-
-### Linting
-
-```zsh
-# Run ruff from root directory for linting
-ruff check
-
-# Run ruff from root directory for code formatting
-ruff format
+python -m unittest discover -s tests
+node --test tests/test_cli.mjs
+ruff check .
+ruff format --check .
 ```
 
 ## Resources
 
-To learn more about developing Slack apps, visit the following pages:
-
-- [API docs](https://docs.slack.dev)
-- [Bolt for Python docs](https://docs.slack.dev/tools/bolt-python/)
+- [Slack API documentation](https://docs.slack.dev)
+- [Bolt for Python documentation](https://docs.slack.dev/tools/bolt-python/)
+- [OpenCode plugin documentation](https://opencode.ai/docs/build/plugins/cli)

@@ -1,10 +1,11 @@
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
-
-from slack_bolt.adapter.socket_mode import SocketModeHandler
+from typing import Any
 
 from bridge.config import BridgeConfig, load_config
+from bridge.control import serve_control
 from bridge.opencode import OpenCodeClient
 from bridge.service import Bridge, create_app, slack_post_reply
 from bridge.state import State
@@ -22,11 +23,36 @@ def build_bridge(app, config: BridgeConfig) -> Bridge:
     )
 
 
+def build_app(
+    config: BridgeConfig,
+    *,
+    app_factory: Callable[..., Any] | None = None,
+    bridge_builder: Callable[[Any, BridgeConfig], Bridge] | None = None,
+) -> tuple[Any, Bridge]:
+    created: dict[str, Bridge] = {}
+    build = bridge_builder or build_bridge
+
+    def factory(app: Any) -> Bridge:
+        bridge = build(app, config)
+        created["bridge"] = bridge
+        return bridge
+
+    app = create_app(factory, app_factory=app_factory)
+    return app, created["bridge"]
+
+
+def _socket_mode_handler():
+    from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+    return SocketModeHandler
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     config = load_config(Path(os.environ.get("BRIDGE_CONFIG", "bridge.toml")))
-    app = create_app(lambda app: build_bridge(app, config))
-    SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()
+    app, bridge = build_app(config)
+    with serve_control(config.control_socket, bridge):
+        _socket_mode_handler()(app, os.environ["SLACK_APP_TOKEN"]).start()
 
 
 if __name__ == "__main__":
