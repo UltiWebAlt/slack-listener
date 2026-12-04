@@ -46,9 +46,10 @@ def _remaining(deadline: float) -> float:
 
 
 def _resolve(host: str, port: int, deadline: float) -> list:
-    if not _DNS_SLOTS.acquire(blocking=False):
-        raise TimeoutError("OpenCode resolution limit reached")
+    slots = _DNS_SLOTS
     outcome: Queue = Queue(maxsize=1)
+    if not slots.acquire(blocking=False):
+        raise TimeoutError("OpenCode resolution limit reached")
 
     def resolve() -> None:
         try:
@@ -56,12 +57,20 @@ def _resolve(host: str, port: int, deadline: float) -> list:
         except (OSError, UnicodeError) as error:
             outcome.put(error)
         finally:
-            _DNS_SLOTS.release()
+            slots.release()
 
-    timeout = _remaining(deadline)
-    Thread(target=resolve, daemon=True).start()
+    started = False
     try:
-        result = outcome.get(timeout=timeout)
+        _remaining(deadline)
+        Thread(target=resolve, daemon=True).start()
+        started = True
+    except RuntimeError:
+        raise OSError("Unable to start OpenCode resolution") from None
+    finally:
+        if not started:
+            slots.release()
+    try:
+        result = outcome.get(timeout=_remaining(deadline))
     except Empty:
         raise TimeoutError("OpenCode deadline exceeded") from None
     if isinstance(result, BaseException):
@@ -74,14 +83,16 @@ def _connect(host: str, port: int, deadline: float):
     error = OSError("OpenCode has no addresses")
     for family, kind, proto, _, address in attempts:
         _remaining(deadline)
-        sock = socket.socket(family, kind, proto)
+        sock = None
         try:
+            sock = socket.socket(family, kind, proto)
             sock.settimeout(_remaining(deadline))
             sock.connect(address)
             sock.settimeout(_remaining(deadline))
         except OSError as failure:
-            sock.close()
             error = failure
+            if sock is not None:
+                sock.close()
             continue
         return sock
     raise error
@@ -221,8 +232,9 @@ class OpenCodeClient:
     def _http_request(self, method, path, body, headers, stream, deadline) -> Iterator[Iterator[bytes]]:
         connection = self._connection(self._host, self._port, timeout=_remaining(deadline))
 
-        def connect(address, timeout, source_address):
-            return _connect(self._host, self._port, deadline)
+        def connect(address, _timeout, _source_address):
+            host, port = address
+            return _connect(host, port, deadline)
 
         def response_factory(sock, *args, **kwargs):
             response = HTTPResponse(sock, *args, **kwargs)
@@ -230,11 +242,15 @@ class OpenCodeClient:
             response.fp = BufferedReader(_DeadlineReader(sock.makefile("rb", buffering=0), sock, deadline))
             return response
 
-        send = connection.send
-
         def send_with_deadline(data):
-            connection.sock.settimeout(_remaining(deadline))
-            send(data)
+            sock = connection.sock
+            view = memoryview(data)
+            while view:
+                sock.settimeout(_remaining(deadline))
+                written = sock.send(view)
+                if written <= 0:
+                    raise OSError("OpenCode send made no progress")
+                view = view[written:]
             _remaining(deadline)
 
         connection._create_connection = connect

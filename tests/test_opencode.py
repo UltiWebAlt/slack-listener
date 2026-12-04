@@ -1,4 +1,5 @@
 import json
+import socket
 import unittest
 from base64 import b64decode
 from unittest.mock import MagicMock, patch
@@ -275,6 +276,7 @@ class OpenCodeClientTests(unittest.TestCase):
                 return super().readinto(memoryview(buffer)[:1])
 
         sock = MagicMock()
+        sock.send.side_effect = lambda data: len(data)
         sock.makefile.side_effect = [BytesIO(), Trickle(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")]
         sock.settimeout.side_effect = timeouts.append
         with patch("bridge.opencode.monotonic", side_effect=lambda: now):
@@ -294,8 +296,6 @@ class OpenCodeClientTests(unittest.TestCase):
         self.assertEqual(len(self.transport.calls), 6)
 
     def test_address_attempts_share_deadline(self):
-        import socket
-
         now = 0.0
         addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (f"192.0.2.{i}", 80)) for i in (1, 2, 3)]
         first, second = MagicMock(), MagicMock()
@@ -350,8 +350,9 @@ class OpenCodeClientTests(unittest.TestCase):
         def send_headers(data):
             nonlocal now
             now = 31.0
+            return len(data)
 
-        sock.sendall.side_effect = send_headers
+        sock.send.side_effect = send_headers
         with (
             patch("bridge.opencode.monotonic", side_effect=lambda: now),
             patch("bridge.opencode.HTTPConnection.connect", lambda connection: setattr(connection, "sock", sock)),
@@ -360,7 +361,7 @@ class OpenCodeClientTests(unittest.TestCase):
 
             with self.assertRaises(OpenCodeError):
                 OpenCodeClient("http://bridge.invalid", SESSION, None).queue("note", OPERATION, {})
-        self.assertEqual(sock.sendall.call_count, 1)
+        self.assertEqual(sock.send.call_count, 1)
         sock.close.assert_called_once()
 
     def test_competing_input_after_success_in_the_finite_response_rejects(self):
@@ -391,3 +392,90 @@ class OpenCodeClientTests(unittest.TestCase):
             self.assertIsNone(client.run("wake", OPERATION, {}))
         self.assertAlmostEqual(pause.call_args.args[0], 0.05)
         self.assertEqual(len(transport.calls), 4)
+
+    def test_default_ports_passed_to_resolver(self):
+        for scheme, port in (("http", 80), ("https", 443)):
+            with self.subTest(scheme=scheme), patch("socket.getaddrinfo", return_value=[]) as resolve:
+                client = OpenCodeClient(f"{scheme}://bridge.invalid", SESSION, None)
+                self.assertIsNone(client.run("wake", OPERATION, {}))
+                resolve.assert_called_once()
+                self.assertEqual(resolve.call_args.args, ("bridge.invalid", port))
+
+    def test_tls_partial_writes_use_remaining_budget(self):
+        from bridge.opencode import OpenCodeError
+
+        now = 0.0
+        sock = MagicMock()
+
+        def partial_send(data):
+            nonlocal now
+            now += 16
+            return 1
+
+        sock.send.side_effect = partial_send
+        with (
+            patch("bridge.opencode.monotonic", side_effect=lambda: now),
+            patch("bridge.opencode.HTTPSConnection.connect", lambda connection: setattr(connection, "sock", sock)),
+            self.assertRaises(OpenCodeError),
+        ):
+            OpenCodeClient("https://bridge.invalid", SESSION, None).queue("note", OPERATION, {})
+        sock.sendall.assert_not_called()
+        self.assertEqual([call.args[0] for call in sock.settimeout.call_args_list], [30, 14])
+        parts = [bytes(call.args[0]) for call in sock.send.call_args_list]
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[1], parts[0][1:])
+        sock.close.assert_called_once()
+
+    def test_dns_slot_not_leaked_on_expiry_or_worker_start_failure(self):
+        from threading import BoundedSemaphore
+
+        from bridge.opencode import _resolve
+
+        for mode in ("expired", "constructor", "start"):
+            with self.subTest(mode=mode):
+                slots = BoundedSemaphore(1)
+                with (
+                    patch("bridge.opencode._DNS_SLOTS", slots),
+                    patch("bridge.opencode.monotonic", return_value=30 if mode == "expired" else 0),
+                    patch("bridge.opencode.Thread") as worker,
+                ):
+                    if mode == "constructor":
+                        worker.side_effect = RuntimeError("fixture worker failure")
+                    else:
+                        worker.return_value.start.side_effect = RuntimeError("fixture worker failure")
+                    with self.assertRaises(OSError):
+                        _resolve("bridge.invalid", 80, 30)
+                self.assertTrue(slots.acquire(blocking=False))
+
+    def test_dns_wait_recomputes_budget_after_worker_start(self):
+        from bridge.opencode import _resolve
+
+        now = 0.0
+
+        def start():
+            nonlocal now
+            now = 12.0
+
+        with (
+            patch("bridge.opencode.monotonic", side_effect=lambda: now),
+            patch("bridge.opencode._DNS_SLOTS"),
+            patch("bridge.opencode.Thread") as worker,
+            patch("bridge.opencode.Queue") as queue,
+        ):
+            worker.return_value.start.side_effect = start
+            queue.return_value.get.return_value = []
+            self.assertEqual(_resolve("bridge.invalid", 80, 30), [])
+        queue.return_value.get.assert_called_once_with(timeout=18)
+
+    def test_socket_creation_failure_tries_next_address(self):
+        from bridge.opencode import _connect
+
+        sock = MagicMock()
+        addresses = [(2, 1, 0, "", (f"192.0.2.{i}", 80)) for i in (1, 2)]
+        with (
+            patch("bridge.opencode.monotonic", return_value=0),
+            patch("bridge.opencode._resolve", return_value=addresses),
+            patch("socket.socket", side_effect=[OSError("fixture socket failure"), sock]),
+        ):
+            self.assertIs(_connect("bridge.invalid", 80, 30), sock)
+        sock.connect.assert_called_once_with(("192.0.2.2", 80))
