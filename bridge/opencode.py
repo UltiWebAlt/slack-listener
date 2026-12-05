@@ -1,4 +1,5 @@
 import json
+import logging
 import socket
 from base64 import b64encode
 from collections.abc import Callable, Iterator
@@ -7,25 +8,34 @@ from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnec
 from io import BufferedReader, RawIOBase
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Thread
-from time import monotonic, sleep
+from time import monotonic
 from typing import Protocol
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 _TIMEOUT = 30.0
-_LOG_ATTEMPTS = 3
-_LOG_RETRY_DELAY = 0.1
+_RUN_TIMEOUT = 300.0
 _DNS_SLOTS = BoundedSemaphore(4)
-_UNFINISHED = object()
 _DELIVERED = "session.inbox.delivered"
 _ENQUEUED = "session.inbox.enqueued"
 _STARTED = "session.execution.started"
 _SUCCEEDED = "session.execution.succeeded"
 _FAILED = frozenset({"session.execution.failed", "session.execution.interrupted"})
 _TEXT = "session.text.ended"
+_TEXT_STARTED = "session.text.started"
+_ATTEMPT = "bridge_attempt"
+_CORRELATED = frozenset({_DELIVERED, _ENQUEUED, _STARTED, _SUCCEEDED, _TEXT, _TEXT_STARTED, *_FAILED})
 
 
 class OpenCodeError(RuntimeError):
-    pass
+    retryable = False
+
+
+class OpenCodeUnavailable(OpenCodeError):
+    retryable = True
+
+
+logger = logging.getLogger(__name__)
 
 
 class _Response(Protocol):
@@ -150,7 +160,10 @@ def _sse_events(chunks: Iterator[bytes], deadline: float) -> Iterator[dict]:
             if event in {"error", "effect/http-api/stream/failure"}:
                 raise OpenCodeError("OpenCode log stream failed")
             if data:
-                item = json.loads("\n".join(data))
+                try:
+                    item = json.loads("\n".join(data))
+                except RecursionError:
+                    raise OpenCodeError("Invalid OpenCode event") from None
                 if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                     raise OpenCodeError("Invalid OpenCode event")
                 yield item
@@ -167,8 +180,21 @@ def _sse_events(chunks: Iterator[bytes], deadline: float) -> Iterator[dict]:
 
 
 class OpenCodeClient:
-    def __init__(self, base_url: str, session_id: str, password: str | None, *, transport: Transport | None = None):
+    def __init__(
+        self,
+        base_url: str,
+        session_id: str,
+        password: str | None,
+        *,
+        transport: Transport | None = None,
+        run_timeout: float | None = None,
+    ):
         self._transport = transport
+        self._run_timeout = run_timeout
+        self._session = session_id
+        self._apply(base_url, password)
+
+    def _apply(self, base_url: str, password: str | None) -> None:
         error = "OpenCode requires an HTTP(S) base URL with a valid port and without credentials, query or fragment"
         try:
             parts = urlsplit(base_url)
@@ -188,15 +214,25 @@ class OpenCodeClient:
         self._connection = HTTPSConnection if parts.scheme == "https" else HTTPConnection
         self._host = parts.hostname
         self._port = port
-        self._session = session_id
+        self._endpoint = (base_url, password)
         prefix = parts.path.rstrip("/")
-        session_path = f"/session/{quote(session_id, safe='')}"
+        session_path = f"/session/{quote(self._session, safe='')}"
         self._synthetic = f"{prefix}/api{session_path}/synthetic"
-        self._experimental = f"{prefix}/api/experimental{session_path}"
+        self._events = f"{prefix}/api/event"
         self._authorization = None
         if password is not None:
             token = b64encode(f"opencode:{password}".encode()).decode("ascii")
             self._authorization = f"Basic {token}"
+
+    @property
+    def endpoint(self) -> tuple[str, str | None]:
+        return self._endpoint
+
+    def rediscover(self, base_url: str, password: str | None) -> bool:
+        if (base_url, password) == self._endpoint:
+            return False
+        self._apply(base_url, password)
+        return True
 
     @contextmanager
     def _request(
@@ -219,12 +255,13 @@ class OpenCodeClient:
                     yield chunks
             _remaining(deadline)
         except (OSError, HTTPException):
-            raise OpenCodeError("OpenCode HTTP request failed") from None
+            raise OpenCodeUnavailable("OpenCode HTTP request failed") from None
 
     @staticmethod
     def _check_response(status: int, content_type: str, stream: bool) -> None:
         if not 200 <= status < 300:
-            raise OpenCodeError(f"OpenCode returned HTTP {status}")
+            error = OpenCodeUnavailable if status >= 500 or status == 401 else OpenCodeError
+            raise error(f"OpenCode returned HTTP {status}")
         if stream and content_type != "text/event-stream":
             raise OpenCodeError("Expected an OpenCode event stream")
 
@@ -273,103 +310,103 @@ class OpenCodeClient:
         with self._request("POST", self._synthetic, deadline, body):
             pass
 
-    def _log(self, query: str, deadline: float) -> Iterator[tuple[int, str, dict]]:
-        with self._request("GET", f"{self._experimental}/log?{query}", deadline, stream=True) as chunks:
-            for event in _sse_events(chunks, deadline):
-                kind = event["type"]
-                durable = event.get("durable")
-                if durable is None and kind not in {_DELIVERED, _ENQUEUED, _STARTED, _SUCCEEDED, _TEXT, *_FAILED}:
-                    continue
-                if not isinstance(durable, dict):
-                    raise OpenCodeError("Missing OpenCode durable sequence")
-                seq, data = durable.get("seq"), event.get("data")
-                if (
-                    type(seq) is not int
-                    or seq < 0
-                    or not isinstance(data, dict)
-                    or durable.get("aggregateID") != self._session
-                    or data.get("sessionID") != self._session
-                ):
-                    raise OpenCodeError("Invalid OpenCode durable event")
-                if kind in {_DELIVERED, _ENQUEUED} and not isinstance(data.get("inboxID"), str):
-                    raise OpenCodeError("Missing OpenCode inbox ID")
-                yield seq, kind, data
+    @contextmanager
+    def _stream(self, deadline: float, resume: bool | None = None) -> Iterator[Iterator[tuple[str, dict]]]:
+        path = self._events
+        if resume is not None:
+            path = f"{path}?{'resume=true' if resume else 'resume=false'}"
+        with self._request("GET", path, deadline, stream=True) as chunks:
 
-    def _snapshot(self, deadline: float) -> tuple[int, set[str]]:
-        watermark, known_inbox = 0, set()
-        for seq, kind, data in self._log("follow=false", deadline):
-            if seq <= watermark:
-                raise OpenCodeError("Invalid OpenCode event order")
-            watermark = seq
-            if kind in {_ENQUEUED, _DELIVERED}:
-                known_inbox.add(data["inboxID"])
-        return watermark, known_inbox
+            def correlated():
+                previous = -1
+                for event in _sse_events(chunks, deadline):
+                    kind = event["type"]
+                    durable, data = event.get("durable"), event.get("data")
+                    relevant = kind in _CORRELATED
+                    if not relevant and (not isinstance(durable, dict) or durable.get("aggregateID") != self._session):
+                        continue
+                    if not isinstance(durable, dict):
+                        raise OpenCodeError("Missing OpenCode durable sequence")
+                    aggregate, seq = durable.get("aggregateID"), durable.get("seq")
+                    if relevant and (
+                        not isinstance(aggregate, str) or not isinstance(data, dict) or data.get("sessionID") != aggregate
+                    ):
+                        raise OpenCodeError("Invalid OpenCode durable event")
+                    if aggregate != self._session:
+                        continue
+                    if type(seq) is not int or seq <= previous:
+                        raise OpenCodeError("Invalid OpenCode durable sequence")
+                    previous = seq
+                    if not relevant:
+                        continue
+                    if kind == _ENQUEUED and not isinstance(data.get("inboxID"), str):
+                        raise OpenCodeError("Missing OpenCode inbox ID")
+                    yield kind, data
 
-    def _reply(self, watermark: int, known_inbox: set[str], inbox_id: str, deadline: float) -> str | None:
-        matched = started = completed = False
+            yield correlated()
+
+    def _correlate(self, events: Iterator[tuple[str, dict]], inbox_id: str, attempt: str) -> str | None:
+        enqueued = started = matched = False
         texts: list[str] = []
         parts: set[tuple[str, int]] = set()
-        previous = watermark
-        events = self._log(f"after={watermark}&follow=false", deadline)
-        try:
-            for seq, kind, data in events:
-                if seq <= previous:
+        for kind, data in events:
+            target = data.get("inboxID") == inbox_id
+            if kind == _ENQUEUED:
+                if not target:
+                    continue
+                item = data.get("item")
+                payload = item.get("payload") if isinstance(item, dict) else None
+                metadata = payload.get("metadata") if isinstance(payload, dict) else None
+                if enqueued or not isinstance(metadata, dict) or metadata.get(_ATTEMPT) != attempt:
                     return None
-                previous = seq
-                if kind == _DELIVERED:
-                    current = data["inboxID"]
-                    if current == inbox_id:
-                        if matched:
-                            return None
-                        matched = True
-                    elif matched or current not in known_inbox:
-                        return None
-                elif kind in _FAILED:
+                enqueued = True
+            elif kind in _FAILED:
+                if matched:
                     return None
-                elif kind == _STARTED:
-                    if not matched or started:
-                        return None
-                    started = True
-                elif kind == _SUCCEEDED:
-                    if not started or not texts or completed:
-                        return None
-                    completed = True
-                elif kind == _TEXT:
-                    message, ordinal, text = data.get("assistantMessageID"), data.get("ordinal"), data.get("text")
-                    if not isinstance(message, str) or type(ordinal) is not int or ordinal < 0 or not isinstance(text, str):
-                        return None
-                    if matched:
-                        if not started or completed:
-                            return None
-                        key = (message, ordinal)
-                        if key in parts:
-                            return None
-                        parts.add(key)
-                        texts.append(text)
-        finally:
-            events.close()
-        if not completed:
-            return _UNFINISHED
-        reply = "\n\n".join(texts)
-        return reply if reply.strip() else None
+            elif kind == _STARTED:
+                if not enqueued or started:
+                    return None
+                started = True
+            elif kind == _DELIVERED:
+                if not started or matched:
+                    return None
+                matched = target
+            elif kind in {_TEXT_STARTED, _TEXT}:
+                if not matched:
+                    continue
+                if kind == _TEXT_STARTED:
+                    continue
+                message, ordinal, value = data.get("assistantMessageID"), data.get("ordinal"), data.get("text")
+                if not isinstance(message, str) or type(ordinal) is not int or ordinal < 0 or not isinstance(value, str):
+                    return None
+                key = (message, ordinal)
+                if key in parts:
+                    return None
+                parts.add(key)
+                texts.append(value)
+            elif kind == _SUCCEEDED:
+                if not matched:
+                    continue
+                reply = "\n\n".join(texts)
+                return reply if reply.strip() else None
+        return None
 
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
         self._submit(text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
 
+    def check_session(self, deadline: float) -> None:
+        path = f"/api/session/{quote(self._session, safe='')}"
+        with self._request("GET", path, deadline):
+            pass
+
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
         inbox_id = f"msg_{operation_id}"
-        deadline = monotonic() + _TIMEOUT
+        attempt = uuid4().hex
+        deadline = monotonic() + (_TIMEOUT if self._run_timeout is None else self._run_timeout)
         try:
-            watermark, known_inbox = self._snapshot(deadline)
-            self._submit(text, inbox_id, metadata, deadline, resume=True)
-            with self._request("POST", f"{self._experimental}/wait", deadline):
-                pass
-            for attempt in range(_LOG_ATTEMPTS):
-                reply = self._reply(watermark, known_inbox, inbox_id, deadline)
-                if reply is not _UNFINISHED:
-                    return reply
-                if attempt + 1 < _LOG_ATTEMPTS:
-                    sleep(min(_LOG_RETRY_DELAY, _remaining(deadline)))
+            with self._stream(deadline, resume=True) as events:
+                self._submit(text, inbox_id, {**metadata, _ATTEMPT: attempt}, deadline, resume=True)
+                return self._correlate(events, inbox_id, attempt)
         except (OpenCodeError, ValueError, TypeError):
-            pass
+            logger.warning("OpenCode run failed for %s", inbox_id, exc_info=True)
         return None

@@ -5,7 +5,8 @@ owner_user_id = "replace-with-owner-user-id"
 chatgpt_bot_id = "replace-with-chatgpt-bot-id"
 chatgpt_user_id = "replace-with-chatgpt-user-id"
 session_id = "replace-with-opencode-session-id"
-opencode_url = "http://127.0.0.1:4096"
+# Written by "opencode service status" / the shared OpenCode background service.
+service_file = "~/.local/state/opencode/service.json"
 state_path = ".bridge/state.db"
 control_socket = ".bridge/control.sock"
 max_bot_turns = 10

@@ -6,7 +6,8 @@ from typing import Any
 
 from bridge.config import BridgeConfig, load_config
 from bridge.control import serve_control
-from bridge.opencode import OpenCodeClient
+from bridge.discovery import discover
+from bridge.resilient import ResilientClient
 from bridge.service import Bridge, create_app, slack_post_reply
 from bridge.state import State
 
@@ -15,7 +16,7 @@ def build_bridge(app, config: BridgeConfig) -> Bridge:
     identity = app.client.auth_test()
     return Bridge(
         state=State(config.state_path, config.max_bot_turns),
-        client=OpenCodeClient(config.opencode_url, config.session_id, os.environ.get("OPENCODE_PASSWORD")),
+        client=ResilientClient(config.service_file, config.session_id, discover=discover),
         config=config,
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
@@ -52,6 +53,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     config = load_config(Path(os.environ.get("BRIDGE_CONFIG", "bridge.toml")))
     app, bridge = build_app(config)
+    bridge.ping()
+    logging.getLogger(__name__).info("verified OpenCode session %s", config.session_id)
     with serve_control(config.control_socket, bridge):
         _socket_mode_handler()(app, os.environ["SLACK_APP_TOKEN"]).start()
 

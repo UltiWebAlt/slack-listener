@@ -18,7 +18,7 @@ CFG = BridgeConfig(
     chatgpt_bot_id="BCHATGPT",
     chatgpt_user_id="UCHATGPT",
     session_id="ses_test",
-    opencode_url="http://127.0.0.1:4096",
+    service_file=Path("/nonexistent/service.json"),
     state_path=Path(".bridge/state.db"),
     control_socket=Path(".bridge/control.sock"),
     max_bot_turns=2,
@@ -126,6 +126,13 @@ class FakeApp:
         self.listeners = []
 
     def message(self, *args, **kwargs):
+        def register(listener):
+            self.listeners.append(listener)
+            return listener
+
+        return register
+
+    def event(self, name):
         def register(listener):
             self.listeners.append(listener)
             return listener
@@ -328,12 +335,13 @@ class FakeWebClient:
 
 
 class AppWiringTests(unittest.TestCase):
-    def test_create_app_registers_exactly_one_message_listener(self):
+    def test_create_app_registers_message_and_mention_listeners(self):
         bridge = RecordingBridge()
         app = create_app(lambda app: bridge, app_factory=FakeApp, client_factory=lambda token: object())
-        self.assertEqual(len(app.listeners), 1)
-        app.listeners[0]({"type": "event_callback"}, None)
-        self.assertEqual(bridge.handled, [{"type": "event_callback"}])
+        self.assertEqual(len(app.listeners), 2)
+        for listener in app.listeners:
+            listener({"type": "event_callback"}, None)
+        self.assertEqual(bridge.handled, [{"type": "event_callback"}, {"type": "event_callback"}])
 
     def test_create_app_injects_one_client_for_the_app_and_posting(self):
         client = object()

@@ -2,7 +2,6 @@ import re
 import tomllib
 from dataclasses import dataclass, fields
 from pathlib import Path
-from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -13,7 +12,7 @@ class BridgeConfig:
     chatgpt_bot_id: str
     chatgpt_user_id: str
     session_id: str
-    opencode_url: str
+    service_file: Path
     state_path: Path
     control_socket: Path
     max_bot_turns: int
@@ -26,26 +25,6 @@ def _required_text(values: dict, field: str) -> str:
     if value.startswith("replace-with-"):
         raise ValueError(f"{field} must replace the example placeholder")
     return value
-
-
-def _validated_url(url: str) -> str:
-    try:
-        parsed = urlsplit(url)
-        valid = (
-            parsed.scheme in ("http", "https")
-            and bool(parsed.hostname)
-            and parsed.username is None
-            and parsed.password is None
-            and (parsed.port is None or parsed.port > 0)
-            and not any(char.isspace() or ord(char) < 32 for char in url)
-            and "?" not in url
-            and "#" not in url
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise ValueError("opencode_url must be an absolute HTTP(S) base URL without credentials, query or fragment")
-    return url
 
 
 def load_config(path: Path) -> BridgeConfig:
@@ -76,6 +55,9 @@ def load_config(path: Path) -> BridgeConfig:
 
     state_path = path.parent / text["state_path"]
     control_socket = path.parent / text["control_socket"]
+    service_file = Path(text["service_file"]).expanduser()
+    if not service_file.is_absolute():
+        service_file = path.parent / service_file
 
     return BridgeConfig(
         workspace_id=text["workspace_id"],
@@ -84,7 +66,7 @@ def load_config(path: Path) -> BridgeConfig:
         chatgpt_bot_id=text["chatgpt_bot_id"],
         chatgpt_user_id=text["chatgpt_user_id"],
         session_id=text["session_id"],
-        opencode_url=_validated_url(text["opencode_url"]),
+        service_file=service_file,
         state_path=state_path,
         control_socket=control_socket,
         max_bot_turns=cap,

@@ -56,6 +56,9 @@ class Bridge:
         self._lock = Lock()
         self._state.bind(config.workspace_id, config.channel_id, config.session_id)
 
+    def ping(self) -> None:
+        self._client.ping()
+
     def handle(self, body: dict) -> None:
         event = classify(body, self._config, self._self_user_id, self._self_bot_id)
         if event is None:
@@ -145,4 +148,5 @@ def create_app(
         bridge.handle(body)
 
     app.message()(listener)
+    app.event("app_mention")(listener)
     return app

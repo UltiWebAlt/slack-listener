@@ -200,6 +200,13 @@ class FakeApp:
 
         return register
 
+    def event(self, name):
+        def register(listener):
+            self.listeners.append(listener)
+            return listener
+
+        return register
+
 
 class RecordingBridge:
     def __init__(self):
@@ -229,6 +236,7 @@ class ControlWiringTests(unittest.TestCase):
         bridge = RecordingBridge()
         app = FakeApp()
         app.listeners.append(lambda body, logger: bridge.handle(body))
+        bridge.ping = lambda: None
         served = []
         started = []
 
@@ -249,7 +257,9 @@ class ControlWiringTests(unittest.TestCase):
             patch("app.build_app", return_value=(app, bridge)),
             patch("app.serve_control", fake_serve),
             patch("app._socket_mode_handler", return_value=FakeHandler),
-            patch("app.load_config", return_value=SimpleNamespace(control_socket=Path("control.sock"))),
+            patch(
+                "app.load_config", return_value=SimpleNamespace(control_socket=Path("control.sock"), session_id="ses_test")
+            ),
             patch.dict(os.environ, {"SLACK_APP_TOKEN": "placeholder"}),
         ):
             main()

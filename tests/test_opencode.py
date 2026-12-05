@@ -3,15 +3,16 @@ import socket
 import unittest
 from base64 import b64decode
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
-from bridge.opencode import OpenCodeClient
+from bridge.opencode import OpenCodeClient, OpenCodeError
 
 SESSION = "ses_bridge"
 SYNTHETIC = f"/api/session/{SESSION}/synthetic"
-WAIT = f"/api/experimental/session/{SESSION}/wait"
-LOG = f"/api/experimental/session/{SESSION}/log"
+EVENTS = "/api/event?resume=true"
 OPERATION = "event-one"
 INBOX_ID = "msg_event-one"
+ATTEMPT = UUID(int=1)
 
 
 def durable(seq, kind, session=SESSION, aggregate=SESSION, **fields):
@@ -61,12 +62,24 @@ class Transport:
 
 
 ACCEPTED = (200, "application/json", b"{}")
-IDLE = (204, "application/json", b"")
-PROOF = (delivered(1), durable(2, "execution.started"), text(3), durable(4, "execution.succeeded"))
+PROOF = (
+    durable(1, "inbox.enqueued", inboxID=INBOX_ID, item={"payload": {"metadata": {"bridge_attempt": ATTEMPT.hex}}}),
+    durable(2, "execution.started"),
+    delivered(3),
+    text(4),
+    durable(5, "execution.succeeded"),
+)
 
 
 def log(*events):
     return 200, "text/event-stream", sse(*events)
+
+
+def other_session(events):
+    return [
+        dict(item, durable={**item["durable"], "aggregateID": "ses_other"}, data={**item["data"], "sessionID": "ses_other"})
+        for item in events
+    ]
 
 
 def backlog(seq):
@@ -74,9 +87,16 @@ def backlog(seq):
 
 
 class OpenCodeClientTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("bridge.opencode.uuid4", return_value=ATTEMPT))
+
     def make(self, responses):
         self.transport = Transport(responses)
         return OpenCodeClient("http://bridge.invalid", SESSION, None, transport=self.transport)
+
+    def test_endpoint_exposes_the_configured_service(self):
+        client = OpenCodeClient("http://bridge.invalid", SESSION, "secret", transport=Transport([]))
+        self.assertEqual(client.endpoint, ("http://bridge.invalid", "secret"))
 
     def test_queue_is_silent_and_idempotent(self):
         client = self.make([ACCEPTED, ACCEPTED])
@@ -90,21 +110,31 @@ class OpenCodeClientTests(unittest.TestCase):
                 {"id": INBOX_ID, "text": "inbox text", "metadata": {"thread": "root"}, "delivery": "queue", "resume": False},
             )
 
-    def test_run_follows_from_the_pre_submit_watermark(self):
-        client = self.make(
-            [
-                log(backlog(8)),
-                ACCEPTED,
-                IDLE,
-                log(delivered(9), durable(10, "execution.started"), text(11), durable(12, "execution.succeeded")),
-            ]
-        )
+    def reply(self, *events):
+        return self.make([log(*events), ACCEPTED]).run("wake", OPERATION, {})
+
+    def test_run_replies_only_with_its_correlated_completion(self):
+        client = self.make([log(*PROOF), ACCEPTED])
         self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
+        self.assertEqual([call["path"] for call in self.transport.calls], [EVENTS, SYNTHETIC])
+        self.assertEqual(self.transport.calls[1]["method"], "POST")
         self.assertEqual(
-            [call["path"] for call in self.transport.calls],
-            [LOG + "?follow=false", SYNTHETIC, WAIT, LOG + "?after=8&follow=false"],
+            self.transport.calls[1]["body"],
+            {
+                "id": INBOX_ID,
+                "text": "wake",
+                "metadata": {"bridge_attempt": ATTEMPT.hex},
+                "delivery": "queue",
+                "resume": True,
+            },
         )
-        self.assertTrue(self.transport.calls[1]["body"]["resume"])
+
+    def test_reused_inbox_id_does_not_match_another_submission(self):
+        old_enqueue = durable(
+            1, "inbox.enqueued", inboxID=INBOX_ID, item={"payload": {"metadata": {"bridge_attempt": "older"}}}
+        )
+        client = self.make([log(old_enqueue, *PROOF[1:]), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
 
     def test_http_request_construction(self):
         connection = MagicMock()
@@ -123,106 +153,123 @@ class OpenCodeClientTests(unittest.TestCase):
     def test_http_and_stream_errors_fail_closed(self):
         error = (503, "text/plain", b"")
         for responses in (
-            [error],
-            [log(), error],
-            [log(), ACCEPTED, error],
-            [log(), ACCEPTED, IDLE, error],
-            [log(), ACCEPTED, IDLE, ACCEPTED],
-            [log(), ACCEPTED, IDLE, (200, "text/event-stream", b"data: broken\n\n")],
-            [log(), ACCEPTED, IDLE, (200, "text/event-stream", sse(*PROOF)[:-2])],
+            [(503, "text/event-stream", sse(*PROOF))],
+            [log(*PROOF), error],
+            [(200, "text/event-stream", b"data: broken\n\n" + sse(*PROOF)), ACCEPTED],
+            [(200, "text/event-stream", sse(*PROOF)[:-2]), ACCEPTED],
         ):
             with self.subTest(length=len(responses)):
                 client = self.make(responses)
                 self.assertIsNone(client.run("wake", OPERATION, {}))
                 self.assertEqual(len(self.transport.calls), len(responses))
 
-    def test_preexisting_input_is_allowed_only_before_the_target(self):
-        for before, expected in ((True, "A correlated reply"), (False, None)):
-            with self.subTest(before=before):
-                deliveries = (
-                    (delivered(2, "msg_backlog"), delivered(3)) if before else (delivered(2), delivered(3, "msg_backlog"))
-                )
-                client = self.make(
-                    [
-                        log(backlog(1)),
-                        ACCEPTED,
-                        IDLE,
-                        log(*deliveries, durable(4, "execution.started"), text(5), durable(6, "execution.succeeded")),
-                    ]
-                )
-                self.assertEqual(client.run("wake", OPERATION, {}), expected)
+    def test_preexisting_input_is_allowed_before_the_target(self):
+        client = self.make(
+            [
+                log(*PROOF[:2], delivered(3, "msg_backlog"), delivered(4), text(5), durable(6, "execution.succeeded")),
+                ACCEPTED,
+            ]
+        )
+        self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
 
-    def test_execution_markers_must_be_unique_and_in_order_through_close(self):
-        delivery, start, reply, success = PROOF
+    def test_execution_markers_must_be_unique_and_in_order(self):
+        enqueue, start, delivery, reply, success = PROOF
         for case, events in {
-            "missing start": (delivery, reply, success),
-            "early start": (durable(1, "execution.started"), delivered(2), reply, success),
+            "missing start": (enqueue, delivery, reply, success),
+            "start after text": (enqueue, delivered(2), text(3), durable(4, "execution.started"), success),
+            "delivery before start": (enqueue, delivered(2), durable(3, "execution.started"), reply, success),
+            "text before delivery": (enqueue, start, text(3), delivered(4), success),
             "early completion": (
-                durable(1, "execution.succeeded"),
-                delivered(2),
-                durable(3, "execution.started"),
-                text(4),
-                durable(5, "execution.succeeded"),
-            ),
-            "text before start": (delivery, text(2), durable(3, "execution.started"), success),
-            "extra start between text and success": (
-                delivery,
+                enqueue,
                 start,
-                reply,
-                durable(4, "execution.started"),
-                durable(5, "execution.succeeded"),
-            ),
-            "failure between text and success": (
                 delivery,
-                start,
-                reply,
-                durable(4, "execution.failed"),
-                durable(5, "execution.succeeded"),
+                durable(4, "execution.succeeded"),
+                text(5),
+                durable(6, "execution.succeeded"),
             ),
-            "interruption between text and success": (
-                delivery,
-                start,
-                reply,
-                durable(4, "execution.interrupted"),
-                durable(5, "execution.succeeded"),
-            ),
-            **{
-                f"late {kind}": (*PROOF, durable(5, f"execution.{kind}"))
-                for kind in ("started", "succeeded", "failed", "interrupted")
-            },
+            "extra start": (*PROOF[:-1], durable(5, "execution.started"), durable(6, "execution.succeeded")),
+            "failed": (*PROOF[:-1], durable(5, "execution.failed"), durable(6, "execution.succeeded")),
+            "interrupted": (*PROOF[:-1], durable(5, "execution.interrupted"), durable(6, "execution.succeeded")),
         }.items():
             with self.subTest(case=case):
-                client = self.make([log(), ACCEPTED, IDLE, log(*events)])
-                self.assertIsNone(client.run("wake", OPERATION, {}))
-                self.assertEqual(len(self.transport.calls), 4)
+                self.assertIsNone(self.reply(*events))
 
-    def test_durable_identity_is_required_in_both_reads(self):
-        for phase in ("snapshot", "follow"):
-            for field, value in (("aggregateID", "ses_other"), ("aggregateID", None), ("seq", None), ("seq", True)):
-                with self.subTest(phase=phase, field=field, value=value):
-                    event = backlog(1) if phase == "snapshot" else delivered(1)
-                    if value is None:
-                        del event["durable"][field]
-                    else:
-                        event["durable"][field] = value
-                    responses = (
-                        [log(event), ACCEPTED, IDLE, log(*PROOF)]
-                        if phase == "snapshot"
-                        else [log(), ACCEPTED, IDLE, log(event, *PROOF[1:])]
-                    )
-                    client = self.make(responses)
-                    self.assertIsNone(client.run("wake", OPERATION, {}))
-                    self.assertEqual(len(self.transport.calls), 1 if phase == "snapshot" else 4)
+    def test_a_queued_run_ignores_work_completed_before_delivery(self):
+        events = (
+            PROOF[0],
+            durable(3, "text.ended", SESSION, assistantMessageID="msg_other", ordinal=0, text="other work"),
+            durable(4, "execution.succeeded"),
+            durable(5, "execution.started"),
+            delivered(6),
+            text(7),
+            durable(8, "execution.succeeded"),
+        )
+        self.assertEqual(self.reply(*events), "A correlated reply")
 
-    def test_duplicate_sequences_are_rejected_in_both_reads(self):
-        for responses in (
-            [log(backlog(1), backlog(1))],
-            [log(), ACCEPTED, IDLE, log(PROOF[0], *PROOF, durable(5, "execution.succeeded"))],
+    def test_target_enqueue_must_anchor_the_execution(self):
+        for events in (
+            PROOF[1:],
+            (
+                PROOF[1],
+                durable(3, "inbox.enqueued", inboxID=INBOX_ID, item={"payload": {"metadata": {"bridge_attempt": "older"}}}),
+                delivered(4),
+                text(5),
+                durable(6, "execution.succeeded"),
+            ),
+            (*PROOF[:3], durable(4, "inbox.enqueued", inboxID=INBOX_ID), text(5), durable(6, "execution.succeeded")),
         ):
-            with self.subTest(phases=len(responses)):
-                client = self.make(responses)
-                self.assertIsNone(client.run("wake", OPERATION, {}))
-                self.assertEqual(len(self.transport.calls), len(responses))
+            with self.subTest(events=[event["type"] for event in events]):
+                self.assertIsNone(self.reply(*events))
+
+    def test_durable_identity_is_required(self):
+        for section, field, value in (
+            ("durable", "aggregateID", "ses_other"),
+            ("durable", "aggregateID", None),
+            ("durable", "seq", None),
+            ("durable", "seq", True),
+            ("data", "sessionID", None),
+            ("data", "sessionID", "ses_other"),
+            ("data", "sessionID", "missing"),
+            ("data", "sessionID", True),
+        ):
+            with self.subTest(field=field, value=value):
+                event = text(4)
+                if value == "missing":
+                    del event[section][field]
+                else:
+                    event[section][field] = value
+                self.assertIsNone(self.reply(*PROOF[:3], event, text(5, ordinal=1), durable(6, "execution.succeeded")))
+
+    def test_duplicate_sequences_are_rejected(self):
+        self.assertIsNone(self.reply(PROOF[0], backlog(1), *PROOF[1:]))
+
+    def test_a_text_part_that_started_before_delivery_is_ignored(self):
+        early = durable(3, "text.started", assistantMessageID="msg_reply", ordinal=0)
+        late = self.reply(*PROOF[:2], early, delivered(4), text(5), durable(6, "execution.succeeded"))
+        self.assertEqual(late, "A correlated reply")
+
+    def test_sequence_validation_includes_other_durable_events_in_the_session(self):
+        for seq, expected in ((2, None), (1, None), (3, "A correlated reply")):
+            with self.subTest(seq=seq):
+                extra = durable(seq, "inbox.cancelled", inboxID="msg_other")
+                events = (
+                    PROOF[0],
+                    durable(2, "execution.started"),
+                    extra,
+                    delivered(4),
+                    text(5),
+                    durable(6, "execution.succeeded"),
+                )
+                self.assertEqual(self.reply(*events), expected)
+
+    def test_deeply_nested_event_returns_no_reply(self):
+        nested = b"data: " + b"[" * 2000 + b"0" + b"]" * 2000 + b"\n\n"
+        client = self.make([(200, "text/event-stream", nested + sse(*PROOF)), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+
+    def test_recognized_markers_without_durable_data_abort(self):
+        client = self.make([(200, "text/event-stream", sse({"type": "session.execution.started"}) + sse(*PROOF)), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
 
     def test_url_parse_failures_are_sanitized(self):
         for url in (
@@ -234,21 +281,21 @@ class OpenCodeClientTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^OpenCode requires an HTTP\\(S\\) base URL"):
                 OpenCodeClient(url, SESSION, None)
 
-    def test_deadline_covers_transport_headers_and_each_stream_read(self):
-        for phase in ("snapshot headers", "follow body", "wait headers"):
+    def test_deadline_covers_stream_headers_and_body(self):
+        for phase in ("headers", "body"):
             with self.subTest(phase=phase):
                 self.check_deadline_phase(phase)
 
     def check_deadline_phase(self, phase):
         now = 0.0
-        transport = Transport([log(), ACCEPTED, IDLE, log(*PROOF)])
+        transport = Transport([log(*PROOF[:2]), ACCEPTED])
 
         def delayed_transport(method, path, body, headers, stream):
             nonlocal now
             response = transport(method, path, body, headers, stream)
-            if (phase == "snapshot headers" and path == LOG + "?follow=false") or (phase == "wait headers" and path == WAIT):
+            if phase == "headers":
                 now = 31.0
-            if phase == "follow body" and path == LOG + "?after=0&follow=false":
+            else:
 
                 def chunks():
                     nonlocal now
@@ -261,7 +308,7 @@ class OpenCodeClientTests(unittest.TestCase):
         client = OpenCodeClient("http://bridge.invalid", SESSION, None, transport=delayed_transport)
         with patch("bridge.opencode.monotonic", side_effect=lambda: now):
             self.assertIsNone(client.run("wake", OPERATION, {}))
-        self.assertEqual(len(transport.calls), {"snapshot headers": 1, "follow body": 4, "wait headers": 3}[phase])
+        self.assertEqual(len(transport.calls), {"headers": 1, "body": 2}[phase])
 
     def test_http_reads_rearm_the_socket_even_within_headers(self):
         from io import BytesIO
@@ -285,15 +332,34 @@ class OpenCodeClientTests(unittest.TestCase):
                 self.assertIsNone(client.run("wake", OPERATION, {}))
         self.assertEqual(timeouts[-3:], [30, 19, 8])
 
-    def test_early_idle_retries_only_a_valid_unfinished_prefix(self):
-        client = self.make([log(), ACCEPTED, IDLE, log(*PROOF[:3]), log(*PROOF)])
-        self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
-        self.assertEqual([c["path"] for c in self.transport.calls[-2:]], [LOG + "?after=0&follow=false"] * 2)
-
-    def test_early_idle_retries_are_bounded(self):
-        client = self.make([log(), ACCEPTED, IDLE, log(), log(), log()])
+    def test_an_unfinished_stream_never_replies(self):
+        client = self.make([log(*PROOF[:-1]), ACCEPTED])
         self.assertIsNone(client.run("wake", OPERATION, {}))
-        self.assertEqual(len(self.transport.calls), 6)
+        self.assertEqual(len(self.transport.calls), 2)
+
+    def test_events_stream_ignores_other_sessions_by_default(self):
+        client = self.make([log(*other_session(PROOF), *PROOF), ACCEPTED])
+        self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
+        self.assertEqual(len(self.transport.calls), 2)
+
+    def test_events_stream_opens_before_the_submission(self):
+        client = self.make([log(*PROOF), ACCEPTED])
+        self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
+        self.assertEqual([call["path"] for call in self.transport.calls], [EVENTS, SYNTHETIC])
+        self.assertEqual((self.transport.calls[0]["method"], self.transport.calls[0]["stream"]), ("GET", True))
+
+    def test_foreign_session_correlation_is_rejected(self):
+        client = self.make([log(*other_session(PROOF)), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+
+    def test_a_whitespace_only_completion_never_replies(self):
+        client = self.make([log(*PROOF[:3], text(4, " \n"), PROOF[-1]), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+
+    def test_only_one_stream_is_opened_per_run(self):
+        client = self.make([log(), ACCEPTED])
+        self.assertIsNone(client.run("wake", OPERATION, {}))
+        self.assertEqual([c["path"] for c in self.transport.calls], [EVENTS, SYNTHETIC])
 
     def test_address_attempts_share_deadline(self):
         now = 0.0
@@ -364,34 +430,53 @@ class OpenCodeClientTests(unittest.TestCase):
         self.assertEqual(sock.send.call_count, 1)
         sock.close.assert_called_once()
 
-    def test_competing_input_after_success_in_the_finite_response_rejects(self):
-        client = self.make([log(), ACCEPTED, IDLE, log(*PROOF, delivered(5, "msg_competing"))])
+    def test_input_delivered_after_the_target_does_not_reply(self):
+        client = self.make([log(*PROOF[:-1], delivered(5, "msg_competing"), durable(6, "execution.succeeded")), ACCEPTED])
         self.assertIsNone(client.run("wake", OPERATION, {}))
-        self.assertEqual(len(self.transport.calls), 4)
+        self.assertEqual(len(self.transport.calls), 2)
 
-    def test_retry_does_not_start_another_request_at_the_deadline(self):
+    def test_a_completed_run_replies_before_the_stream_closes(self):
         now = 0.0
-        transport = Transport([log(), ACCEPTED, IDLE, log()])
+        transport = Transport([log(*PROOF), ACCEPTED])
+
+        def delayed_transport(method, path, body, headers, stream):
+            response = transport(method, path, body, headers, stream)
+            if path == EVENTS:
+
+                def chunks():
+                    nonlocal now
+                    yield response.body
+                    now = 31.0
+                    yield b": keepalive\n\n"
+
+                response.stream = chunks
+            return response
+
+        client = OpenCodeClient("http://bridge.invalid", SESSION, None, transport=delayed_transport)
+        with patch("bridge.opencode.monotonic", side_effect=lambda: now):
+            self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
+
+    def test_stream_past_the_deadline_never_replies(self):
+        now = 0.0
+        transport = Transport([log(*PROOF), ACCEPTED])
 
         def delayed_close(method, path, body, headers, stream):
             nonlocal now
             response = transport(method, path, body, headers, stream)
-            if path == LOG + "?after=0&follow=false":
-                now = 29.95
+            if path == EVENTS:
+
+                def chunks():
+                    nonlocal now
+                    yield response.body[:10]
+                    now = 31.0
+                    yield response.body[10:]
+
+                response.stream = chunks
             return response
 
-        def advance(delay):
-            nonlocal now
-            now += delay
-
         client = OpenCodeClient("http://bridge.invalid", SESSION, None, transport=delayed_close)
-        with (
-            patch("bridge.opencode.monotonic", side_effect=lambda: now),
-            patch("bridge.opencode.sleep", side_effect=advance) as pause,
-        ):
+        with patch("bridge.opencode.monotonic", side_effect=lambda: now):
             self.assertIsNone(client.run("wake", OPERATION, {}))
-        self.assertAlmostEqual(pause.call_args.args[0], 0.05)
-        self.assertEqual(len(transport.calls), 4)
 
     def test_default_ports_passed_to_resolver(self):
         for scheme, port in (("http", 80), ("https", 443)):
@@ -402,7 +487,6 @@ class OpenCodeClientTests(unittest.TestCase):
                 self.assertEqual(resolve.call_args.args, ("bridge.invalid", port))
 
     def test_tls_partial_writes_use_remaining_budget(self):
-        from bridge.opencode import OpenCodeError
 
         now = 0.0
         sock = MagicMock()

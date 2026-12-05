@@ -15,7 +15,7 @@ class EventTests(unittest.TestCase):
         chatgpt_bot_id="BCHATGPT",
         chatgpt_user_id="UCHATGPT",
         session_id="ses_test",
-        opencode_url="http://127.0.0.1:4096",
+        service_file=Path("/nonexistent/service.json"),
         state_path=Path(".bridge/state.db"),
         control_socket=Path(".bridge/control.sock"),
         max_bot_turns=2,
@@ -134,7 +134,7 @@ owner_user_id = "UOWNER"
 chatgpt_bot_id = "BCHATGPT"
 chatgpt_user_id = "UCHATGPT"
 session_id = "ses_test"
-opencode_url = "http://127.0.0.1:4096"
+service_file = "/nonexistent/service.json"
 state_path = ".bridge/state.db"
 control_socket = ".bridge/control.sock"
 """
@@ -157,7 +157,7 @@ control_socket = ".bridge/control.sock"
                     chatgpt_bot_id="BCHATGPT",
                     chatgpt_user_id="UCHATGPT",
                     session_id="ses_test",
-                    opencode_url="http://127.0.0.1:4096",
+                    service_file=Path("/nonexistent/service.json"),
                     state_path=Path(folder) / ".bridge/state.db",
                     control_socket=Path(folder) / ".bridge/control.sock",
                     max_bot_turns=2,
@@ -169,26 +169,12 @@ control_socket = ".bridge/control.sock"
                     with self.assertRaisesRegex(ValueError, "max_bot_turns"):
                         load_config(path)
 
-    def test_config_rejects_url_credentials_without_echoing_input(self):
-        username = "synthetic-test-user"
-        password = "synthetic-test-password"
-        url = f"https://{username}:{password}@example.invalid"
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "bridge.toml"
-            path.write_text(self.valid.replace("http://127.0.0.1:4096", url) + "max_bot_turns = 2\n", encoding="utf-8")
-            with self.assertRaises(ValueError) as error:
-                load_config(path)
-
-        message = str(error.exception)
-        self.assertTrue("opencode_url" in message, "validation error did not identify opencode_url")
-        self.assertFalse(any(value in message for value in (url, username, password)), "validation error echoed URL input")
-
     def test_config_rejects_invalid_fields(self):
         cases = (
             ('workspace_id = "TTEST"', "", "workspace_id"),
             ('channel_id = "CTEST"', 'channel_id = " "', "channel_id"),
             ('owner_user_id = "UOWNER"', "owner_user_id = 3", "owner_user_id"),
-            ('opencode_url = "http://127.0.0.1:4096"', 'opencode_url = "file:///tmp/server"', "opencode_url"),
+            ('service_file = "/nonexistent/service.json"', 'service_file = " "', "service_file"),
             ('state_path = ".bridge/state.db"', 'state_path = ""', "state_path"),
             ('state_path = ".bridge/state.db"', 'state_path = " state.db"', "state_path"),
             ('control_socket = ".bridge/control.sock"', 'control_socket = "\\u0000"', "control_socket"),
