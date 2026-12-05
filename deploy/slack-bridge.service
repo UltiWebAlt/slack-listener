@@ -1,0 +1,16 @@
+[Unit]
+Description=Slack-OpenCode bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/PycharmProjects/slack-agent/slack-listener/.bridge
+Environment=BRIDGE_CONFIG=%h/Projects/PycharmProjects/slack-agent/slack-listener/.bridge/bridge.toml
+EnvironmentFile=%h/.config/slack-bridge/env
+ExecStart=%h/Projects/PycharmProjects/slack-agent/slack-listener/.venv/bin/python %h/Projects/PycharmProjects/slack-agent/slack-listener/app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
