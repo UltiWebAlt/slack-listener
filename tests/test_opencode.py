@@ -172,12 +172,9 @@ class OpenCodeClientTests(unittest.TestCase):
         )
         self.assertEqual(client.run("wake", OPERATION, {}), "A correlated reply")
 
-    def test_execution_markers_must_be_unique_and_in_order(self):
-        enqueue, start, delivery, reply, success = PROOF
+    def test_uncorrelated_completions_and_failures_never_reply(self):
+        enqueue, start, delivery, _reply, success = PROOF
         for case, events in {
-            "missing start": (enqueue, delivery, reply, success),
-            "start after text": (enqueue, delivered(2), text(3), durable(4, "execution.started"), success),
-            "delivery before start": (enqueue, delivered(2), durable(3, "execution.started"), reply, success),
             "text before delivery": (enqueue, start, text(3), delivered(4), success),
             "early completion": (
                 enqueue,
@@ -187,12 +184,27 @@ class OpenCodeClientTests(unittest.TestCase):
                 text(5),
                 durable(6, "execution.succeeded"),
             ),
-            "extra start": (*PROOF[:-1], durable(5, "execution.started"), durable(6, "execution.succeeded")),
             "failed": (*PROOF[:-1], durable(5, "execution.failed"), durable(6, "execution.succeeded")),
             "interrupted": (*PROOF[:-1], durable(5, "execution.interrupted"), durable(6, "execution.succeeded")),
         }.items():
             with self.subTest(case=case):
                 self.assertIsNone(self.reply(*events))
+
+    def test_a_run_delivered_after_a_previous_turn_completes_replies(self):
+        events = (
+            PROOF[0],
+            durable(2, "execution.started"),
+            durable(3, "execution.succeeded"),
+            delivered(4),
+            durable(5, "execution.started"),
+            text(6),
+            durable(7, "execution.succeeded"),
+        )
+        self.assertEqual(self.reply(*events), "A correlated reply")
+
+    def test_delivery_does_not_need_a_prior_execution_marker(self):
+        events = (PROOF[0], delivered(2), text(3), durable(4, "execution.succeeded"))
+        self.assertEqual(self.reply(*events), "A correlated reply")
 
     def test_a_queued_run_ignores_work_completed_before_delivery(self):
         events = (

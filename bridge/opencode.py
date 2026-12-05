@@ -346,7 +346,7 @@ class OpenCodeClient:
             yield correlated()
 
     def _correlate(self, events: Iterator[tuple[str, dict]], inbox_id: str, attempt: str) -> str | None:
-        enqueued = started = matched = False
+        enqueued = matched = False
         texts: list[str] = []
         parts: set[tuple[str, int]] = set()
         for kind, data in events:
@@ -363,14 +363,14 @@ class OpenCodeClient:
             elif kind in _FAILED:
                 if matched:
                     return None
-            elif kind == _STARTED:
-                if not enqueued or started:
-                    return None
-                started = True
             elif kind == _DELIVERED:
-                if not started or matched:
+                if not target:
+                    if matched:
+                        return None
+                    continue
+                if not enqueued or matched:
                     return None
-                matched = target
+                matched = True
             elif kind in {_TEXT_STARTED, _TEXT}:
                 if not matched:
                     continue
