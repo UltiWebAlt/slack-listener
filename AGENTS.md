@@ -22,9 +22,19 @@ Where read-only diagnostic evidence lives. Update this section whenever ChatGPT 
 - **LiteLLM gateway** - `http://127.0.0.1:4000/v1`. This is the only place `/v1/models` lives: `GET /v1/models` returns 200 with `$LITELLM_OPENCODE_KEY`. `/v1/telemetry` does not exist (404).
 - **Switchyard** - no endpoint or code location confirmed yet.
 
+## Tests
+
+The project uses `unittest`, not pytest. Run the suite with:
+
+```
+.venv/bin/python -m unittest discover -s tests
+```
+
+Run a single module with `.venv/bin/python -m unittest tests.test_<name>`. Use the project virtualenv interpreter; a system-level `pytest` exists on `PATH` but is not the project's test runner and must not be used.
+
 ## Before you finish
 
-Run `ruff check .` and `ruff format --check .`. CI runs the same on every PR.
+Run the tests above, then `ruff check .` and `ruff format --check .`. CI runs the same on every PR. Use the system `ruff`, not `.venv/bin/ruff`.
 
 ## Code Style
 

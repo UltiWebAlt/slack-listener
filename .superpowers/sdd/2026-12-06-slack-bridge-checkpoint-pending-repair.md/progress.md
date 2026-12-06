@@ -8,3 +8,5 @@ Task 1: complete (tests: python -m unittest discover -s tests -> 191 OK, ruff cl
 - Task 4 (durable pending lifecycle) in progress.
 - Task 4 complete (collab_pending.state lifecycle, claim/fail, migration retires old rows as failed). 212 tests OK, ruff clean. Commit 4d1331b.
 - Task 5 (drain stage-then-ack) in progress.
+- Task 5 complete (peek + stage_collaboration atomic ack, drain non-destructive). 216 tests OK, ruff clean. Commit 52e4cdc.
+- Task 6 (strict mock timestamp validation) in progress.

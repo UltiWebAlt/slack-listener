@@ -1,9 +1,10 @@
 import inspect
+import re
 import unittest
 
 from slack_sdk.web.base_client import BaseClient
 
-from bridge.history import SlackApiError, WebApiHistory
+from bridge.history import HistoryPoller, SlackApiError, WebApiHistory
 
 
 class RecordingSlackResponse(dict):
@@ -13,10 +14,25 @@ class RecordingSlackResponse(dict):
         self.headers = {}
 
 
+SLACK_TS = re.compile(r"^\d+\.\d{1,6}$")
+TIMESTAMP_PARAMS = ("oldest", "latest", "ts")
+
+
 class SignatureStrictClient:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = []
+
+    @staticmethod
+    def _validate(params):
+        if not isinstance(params, dict):
+            return
+        for name in TIMESTAMP_PARAMS:
+            if name not in params:
+                continue
+            value = params[name]
+            if not isinstance(value, str) or SLACK_TS.fullmatch(value) is None or value.startswith("0.000000"):
+                raise TypeError(f"invalid Slack {name}: {value!r}")
 
     def api_call(
         self,
@@ -30,6 +46,7 @@ class SignatureStrictClient:
         headers=None,
         auth=None,
     ):
+        self._validate(params)
         self.calls.append(
             {
                 "api_method": api_method,
@@ -126,6 +143,34 @@ class WebApiHistoryTests(unittest.TestCase):
         with self.assertRaises(SlackApiError) as raised:
             history.history("C1", oldest=None, cursor=None)
         self.assertTrue(raised.exception.transient)
+
+
+class StrictTimestampMockTests(unittest.TestCase):
+    def test_mock_rejects_zero_and_bare_timestamps(self):
+        client = SignatureStrictClient([])
+        for bad in ("0", "0.000000", 0.0, "100", 100.0):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                client.api_call("conversations.history", http_verb="GET", params={"channel": "C1", "oldest": bad})
+        self.assertEqual(client.calls, [])
+
+    def test_mock_accepts_slack_timestamps(self):
+        client = SignatureStrictClient([{"messages": []}])
+        client.api_call(
+            "conversations.replies",
+            http_verb="GET",
+            params={"channel": "C1", "ts": "1796589471.922339", "oldest": "1796589000.500000"},
+        )
+        self.assertEqual(len(client.calls), 1)
+
+    def test_poller_never_sends_invalid_oldest(self):
+        client = SignatureStrictClient([{"messages": [{"ts": "1796589480.100000"}], "response_metadata": {}}])
+        poller = HistoryPoller(WebApiHistory(client), sleep=lambda _: None)
+        poller.poll("C1", roots=(), checkpoint=None)
+        poller.poll("C1", roots=(), checkpoint="1796589471.922339")
+        self.assertEqual(
+            [call["params"].get("oldest") for call in client.calls],
+            ["0.000001", "0.000001", "1796589471.922339"],
+        )
 
 
 class PollerOverWebApiTests(unittest.TestCase):
