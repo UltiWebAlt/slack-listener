@@ -45,7 +45,7 @@ class WebApiHistory:
         from slack_sdk.errors import SlackApiError as SdkError
 
         try:
-            return self._client.api_call(method, **params)
+            return self._client.api_call(method, http_verb="GET", params=params)
         except SdkError as error:
             response = error.response
             if response is not None and response.status_code == 429:

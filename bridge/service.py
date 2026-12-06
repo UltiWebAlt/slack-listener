@@ -217,6 +217,7 @@ class Bridge:
             )
             for message in collab.filter(messages):
                 self._polled(collab, message)
+            collab.record_checkpoint(_advanced)
             deliveries = collab.drain()
         for delivery in deliveries:
             self._state.stage_deliveries(
