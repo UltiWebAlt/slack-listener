@@ -15,7 +15,7 @@ CFG = BridgeConfig(
     workspace_id="TTEST",
     channel_id="CTEST",
     owner_user_id="UOWNER",
-    chatgpt_bot_id="BCHATGPT",
+    chatgpt_app_id="ACHATGPT",
     chatgpt_user_id="UCHATGPT",
     session_id="ses_test",
     service_file=Path("/nonexistent/service.json"),
@@ -47,6 +47,7 @@ def chatgpt_body(text="<@USELF> hello", ts="100.000001", thread_ts=None):
         "channel": "CTEST",
         "bot_id": "BCHATGPT",
         "user": "UCHATGPT",
+        "app_id": "ACHATGPT",
         "ts": ts,
         "text": text,
     }

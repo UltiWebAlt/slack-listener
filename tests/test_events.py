@@ -12,7 +12,7 @@ class EventTests(unittest.TestCase):
         workspace_id="TTEST",
         channel_id="CTEST",
         owner_user_id="UOWNER",
-        chatgpt_bot_id="BCHATGPT",
+        chatgpt_app_id="ACHATGPT",
         chatgpt_user_id="UCHATGPT",
         session_id="ses_test",
         service_file=Path("/nonexistent/service.json"),
@@ -53,22 +53,41 @@ class EventTests(unittest.TestCase):
             ("token with suffix", {"text": "<@USELF|OpenCode>"}, {}, ("owner", "queue")),
             (
                 "modern bot continue",
-                {"bot_id": "BCHATGPT", "user": "UCHATGPT", "text": "continue"},
+                {"bot_id": "BCHATGPT", "user": "UCHATGPT", "app_id": "ACHATGPT", "text": "continue"},
                 {},
                 ("chatgpt", "queue"),
             ),
             (
                 "legacy bot mention",
-                {"subtype": "bot_message", "bot_id": "BCHATGPT", "user": None, "text": "<@USELF>"},
+                {
+                    "subtype": "bot_message",
+                    "bot_id": "BCHATGPT",
+                    "user": None,
+                    "app_id": "ACHATGPT",
+                    "text": "<@USELF>",
+                },
                 {},
                 ("chatgpt", "wake"),
             ),
             (
                 "bot follow-up",
-                {"bot_id": "BCHATGPT", "user": "UCHATGPT", "text": "Follow-up for <@USELF>: clarify"},
+                {
+                    "bot_id": "BCHATGPT",
+                    "user": "UCHATGPT",
+                    "app_id": "ACHATGPT",
+                    "text": "Follow-up for <@USELF>: clarify",
+                },
                 {},
                 ("chatgpt", "wake"),
             ),
+            ("chatgpt app mention", {"app_id": "ACHATGPT", "text": "<@USELF>"}, {}, ("chatgpt", "wake")),
+            ("chatgpt app plain", {"app_id": "ACHATGPT", "text": "hello"}, {}, ("chatgpt", "queue")),
+            ("chatgpt app continue", {"app_id": "ACHATGPT", "text": "continue"}, {}, ("chatgpt", "queue")),
+            ("owner app mention", {"app_id": "AOWNER", "text": "<@USELF>"}, {}, ("owner", "wake")),
+            ("other app owner", {"app_id": "AOTHER", "text": "hello"}, {}, ("owner", "queue")),
+            ("other app other user", {"app_id": "AOTHER", "user": "UREADER"}, {}, None),
+            ("self user with chatgpt app", {"app_id": "ACHATGPT", "user": "USELF"}, {}, None),
+            ("self bot with chatgpt app", {"bot_id": "BSELF", "app_id": "ACHATGPT"}, {}, None),
             ("owner with configured bot marker", {"bot_id": "BCHATGPT", "text": "continue"}, {}, None),
             ("self with configured bot marker", {"bot_id": "BCHATGPT", "user": "USELF"}, {}, None),
             ("edit", {"subtype": "message_changed"}, {}, None),
@@ -131,7 +150,7 @@ class ConfigTests(unittest.TestCase):
     valid = """workspace_id = "TTEST"
 channel_id = "CTEST"
 owner_user_id = "UOWNER"
-chatgpt_bot_id = "BCHATGPT"
+chatgpt_app_id = "ACHATGPT"
 chatgpt_user_id = "UCHATGPT"
 session_id = "ses_test"
 service_file = "/nonexistent/service.json"
@@ -154,7 +173,7 @@ control_socket = ".bridge/control.sock"
                     workspace_id="TTEST",
                     channel_id="CTEST",
                     owner_user_id="UOWNER",
-                    chatgpt_bot_id="BCHATGPT",
+                    chatgpt_app_id="ACHATGPT",
                     chatgpt_user_id="UCHATGPT",
                     session_id="ses_test",
                     service_file=Path("/nonexistent/service.json"),
@@ -178,6 +197,7 @@ control_socket = ".bridge/control.sock"
             ('state_path = ".bridge/state.db"', 'state_path = ""', "state_path"),
             ('state_path = ".bridge/state.db"', 'state_path = " state.db"', "state_path"),
             ('control_socket = ".bridge/control.sock"', 'control_socket = "\\u0000"', "control_socket"),
+            ('chatgpt_app_id = "ACHATGPT"', 'chatgpt_app_id = "BCHATGPT"', "chatgpt_app_id"),
             ('channel_id = "CTEST"', 'channel_id = "CTEST"\nunexpected = true', "unknown"),
         )
         with TemporaryDirectory() as folder:

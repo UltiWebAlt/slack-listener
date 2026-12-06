@@ -35,18 +35,16 @@ def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str)
     if subtype not in (None, "bot_message"):
         return None
     if "bot_id" in event or subtype == "bot_message":
-        bot_id = event.get("bot_id")
-        if bot_id == self_bot_id or bot_id != cfg.chatgpt_bot_id:
+        if event.get("bot_id") == self_bot_id or event.get("user") == self_user_id:
             return None
-        bot_user = event.get("user")
-        if bot_user is not None and (bot_user == self_user_id or bot_user != cfg.chatgpt_user_id):
+        if event.get("app_id") != cfg.chatgpt_app_id:
             return None
         actor = "chatgpt"
     else:
         user = event.get("user")
         if user == self_user_id or user != cfg.owner_user_id:
             return None
-        actor = "owner"
+        actor = "chatgpt" if event.get("app_id") == cfg.chatgpt_app_id else "owner"
 
     text = event.get("text")
     if not _nonblank(text):

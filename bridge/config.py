@@ -9,7 +9,7 @@ class BridgeConfig:
     workspace_id: str
     channel_id: str
     owner_user_id: str
-    chatgpt_bot_id: str
+    chatgpt_app_id: str
     chatgpt_user_id: str
     session_id: str
     service_file: Path
@@ -47,8 +47,8 @@ def load_config(path: Path) -> BridgeConfig:
         raise ValueError("workspace_id must be a Slack workspace ID")
     if not re.fullmatch(r"[CG][A-Z0-9]+", text["channel_id"]):
         raise ValueError("channel_id must be a Slack channel ID")
-    if not re.fullmatch(r"B[A-Z0-9]+", text["chatgpt_bot_id"]):
-        raise ValueError("chatgpt_bot_id must be a Slack bot ID")
+    if not re.fullmatch(r"A[A-Z0-9]+", text["chatgpt_app_id"]):
+        raise ValueError("chatgpt_app_id must be a Slack app ID")
     for field in ("owner_user_id", "chatgpt_user_id"):
         if not re.fullmatch(r"[UW][A-Z0-9]+", text[field]):
             raise ValueError(f"{field} must be a Slack user ID")
@@ -63,7 +63,7 @@ def load_config(path: Path) -> BridgeConfig:
         workspace_id=text["workspace_id"],
         channel_id=text["channel_id"],
         owner_user_id=text["owner_user_id"],
-        chatgpt_bot_id=text["chatgpt_bot_id"],
+        chatgpt_app_id=text["chatgpt_app_id"],
         chatgpt_user_id=text["chatgpt_user_id"],
         session_id=text["session_id"],
         service_file=service_file,

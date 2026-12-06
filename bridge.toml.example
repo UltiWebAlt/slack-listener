@@ -2,7 +2,7 @@
 workspace_id = "replace-with-slack-workspace-id"
 channel_id = "replace-with-channel-id"
 owner_user_id = "replace-with-owner-user-id"
-chatgpt_bot_id = "replace-with-chatgpt-bot-id"
+chatgpt_app_id = "replace-with-chatgpt-app-id"
 chatgpt_user_id = "replace-with-chatgpt-user-id"
 session_id = "replace-with-opencode-session-id"
 # Written by "opencode service status" / the shared OpenCode background service.

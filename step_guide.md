@@ -92,5 +92,5 @@ ruff format --check .
 
 ## Configuration notes
 
-- `chatgpt_user_id` is appended to a run reply while the thread still has turns available, so the named user is notified. Set it to the ChatGPT app user if you want ChatGPT pinged; pointing it at the bridge's own user only makes the bot mention itself.
+- `chatgpt_app_id` identifies the ChatGPT integration, which posts as the owner with no `bot_id`; those messages are classified as `chatgpt` and subject to `max_bot_turns`. `chatgpt_user_id` is appended to a run reply while the thread still has turns available, so the named user is notified. Set it to the ChatGPT app user if you want ChatGPT pinged; pointing it at the bridge's own user only makes the bot mention itself.
 - `max_bot_turns` bounds how many ChatGPT‑triggered replies a thread gets before it pauses; see README "Turn caps".
