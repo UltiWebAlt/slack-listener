@@ -211,9 +211,16 @@ class FakeApp:
 class RecordingBridge:
     def __init__(self):
         self.handled = []
+        self.started = False
 
     def handle(self, body):
         self.handled.append(body)
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.started = False
 
     def continue_thread(self, root_ts):
         return Decision("none")

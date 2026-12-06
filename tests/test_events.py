@@ -120,7 +120,16 @@ class EventTests(unittest.TestCase):
                     actor, intent = expected
                     self.assertEqual(
                         result,
-                        Incoming("TTEST:CTEST:100.000001", "100.000001", event.get("text", "hello"), actor, intent, False),
+                        Incoming(
+                            "TTEST:CTEST:100.000001",
+                            "100.000001",
+                            event.get("text", "hello"),
+                            actor,
+                            intent,
+                            False,
+                            "event",
+                            event.get("app_id"),
+                        ),
                     )
 
     def test_thread_routing(self):

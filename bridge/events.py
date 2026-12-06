@@ -12,45 +12,78 @@ class Incoming:
     actor: Literal["owner", "chatgpt"]
     intent: Literal["queue", "wake", "continue"]
     in_thread: bool
+    source: Literal["event", "poll"] = "event"
+    app_id: str | None = None
+    user_id: str | None = None
+    correlation: str | None = None
+
+    @property
+    def key_ts(self) -> str:
+        # Support keys formatted as "event-<ts>" in tests or "<workspace>:<channel>:<ts>" in production
+        if "-" in self.key:
+            return self.key.split("-")[-1]
+        return self.key.rsplit(":", 1)[-1]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Incoming):
+            return NotImplemented
+        identity = (
+            self.key,
+            self.root_ts,
+            self.text,
+            self.actor,
+            self.intent,
+            self.in_thread,
+            self.source,
+            self.app_id,
+        )
+        return identity == (
+            other.key,
+            other.root_ts,
+            other.text,
+            other.actor,
+            other.intent,
+            other.in_thread,
+            other.source,
+            other.app_id,
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.key, self.root_ts, self.text, self.actor, self.intent, self.in_thread, self.source, self.app_id))
 
 
 def _nonblank(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) -> Incoming | None:
-    event = body.get("event")
-    if not isinstance(event, dict) or event.get("type") != "message":
+def _actor(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) -> Literal["owner", "chatgpt"] | None:
+    if event.get("bot_id") == self_bot_id or event.get("user") == self_user_id:
         return None
+    app_id = event.get("app_id")
+    if app_id is None:
+        if "bot_id" in event or event.get("subtype") == "bot_message":
+            return None
+        if event.get("user") != cfg.owner_user_id:
+            return None
+        return "owner"
+    if app_id == cfg.chatgpt_app_id:
+        return "chatgpt"
+    return None
 
-    workspace = body.get("team_id")
+
+def _shape(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str, *, source: str) -> Incoming | None:
     channel = event.get("channel")
     ts = event.get("ts")
-    if workspace != cfg.workspace_id or channel != cfg.channel_id or not _nonblank(ts):
+    if channel != cfg.channel_id or not _nonblank(ts):
         return None
-    if not _nonblank(body.get("api_app_id")) or not (_nonblank(body.get("event_id")) or _nonblank(event.get("event_ts"))):
+    if event.get("type") != "message":
+        return None
+    if event.get("subtype") not in (None, "bot_message"):
         return None
 
-    subtype = event.get("subtype")
-    if subtype not in (None, "bot_message"):
+    actor = _actor(event, cfg, self_user_id, self_bot_id)
+    if actor is None:
         return None
-    if "bot_id" in event or subtype == "bot_message":
-        if event.get("bot_id") == self_bot_id or event.get("user") == self_user_id:
-            return None
-        if event.get("app_id") != cfg.chatgpt_app_id:
-            return None
-        actor = "chatgpt"
-    else:
-        user = event.get("user")
-        if user == self_user_id or user != cfg.owner_user_id:
-            return None
-        app_id = event.get("app_id")
-        if app_id == cfg.chatgpt_app_id:
-            actor = "chatgpt"
-        elif app_id is None:
-            actor = "owner"
-        else:
-            return None
 
     text = event.get("text")
     if not _nonblank(text):
@@ -67,4 +100,33 @@ def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str)
     else:
         intent = "queue"
 
-    return Incoming(f"{workspace}:{channel}:{ts}", root_ts, text, actor, intent, root_ts != ts)
+    return Incoming(
+        f"{cfg.workspace_id}:{channel}:{ts}",
+        root_ts,
+        text,
+        actor,
+        intent,
+        root_ts != ts,
+        source,
+        event.get("app_id"),
+        event.get("user"),
+    )
+
+
+def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) -> Incoming | None:
+    event = body.get("event")
+    if not isinstance(event, dict) or event.get("type") != "message":
+        return None
+    if body.get("team_id") != cfg.workspace_id:
+        return None
+    if not _nonblank(body.get("api_app_id")):
+        return None
+    if not (_nonblank(body.get("event_id")) or _nonblank(event.get("event_ts"))):
+        return None
+    return _shape(event, cfg, self_user_id, self_bot_id, source="event")
+
+
+def classify_polled(message: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) -> Incoming | None:
+    if not isinstance(message, dict):
+        return None
+    return _shape(message, cfg, self_user_id, self_bot_id, source="poll")

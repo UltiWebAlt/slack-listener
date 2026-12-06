@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 from os import chmod
 from pathlib import Path
+from time import time
 from typing import Literal
 
+from bridge.collab import Collaboration
 from bridge.events import Incoming
 
 
@@ -29,10 +31,11 @@ def _operation_id(*identity: str | int) -> str:
 
 
 class State:
-    def __init__(self, path: Path, max_bot_turns: int):
+    def __init__(self, path: Path, max_bot_turns: int, *, channel_id: str = ""):
         if type(max_bot_turns) is not int or max_bot_turns <= 0:
             raise ValueError("max_bot_turns must be a positive integer")
         self._path = path
+        self._channel = channel_id
         self._max_bot_turns = max_bot_turns
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._restrict_database_files()
@@ -65,6 +68,113 @@ class State:
                     value TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_sessions (
+                    session INTEGER PRIMARY KEY AUTOINCREMENT,
+                    root_ts TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    deadline REAL NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_requests (
+                    session INTEGER NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    root_ts TEXT NOT NULL,
+                    ask_ts TEXT NOT NULL,
+                    deadline REAL NOT NULL,
+                    state TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    answer_ts TEXT,
+                    diagnostics TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (session, correlation_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_exchanges (
+                    session INTEGER NOT NULL,
+                    correlation_id TEXT NOT NULL,
+                    ask_ts TEXT NOT NULL,
+                    expiry REAL NOT NULL DEFAULT 1e18,
+                    UNIQUE (session, correlation_id)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_dedup (
+                    kind TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (kind, value)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_terminal (
+                    session INTEGER NOT NULL,
+                    correlation_id TEXT,
+                    outcome TEXT NOT NULL,
+                    at REAL NOT NULL,
+                    UNIQUE (session, outcome)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_scope (
+                    root_ts TEXT NOT NULL,
+                    diagnostics TEXT NOT NULL,
+                    excluded TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY (root_ts)
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_monitor (
+                    event_key TEXT NOT NULL PRIMARY KEY,
+                    payload TEXT
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_meta (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_delivery (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    channel TEXT NOT NULL,
+                    thread_ts TEXT NOT NULL,
+                    text TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_pending (
+                    session INTEGER NOT NULL PRIMARY KEY,
+                    correlation TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    reply_ts TEXT NOT NULL,
+                    question TEXT NOT NULL DEFAULT ''
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS autoresume (
+                    root_ts TEXT NOT NULL PRIMARY KEY,
+                    armed_at REAL NOT NULL,
+                    armed_claim INTEGER
+                )
+            """)
+            self._add_columns(db)
+
+    _MIGRATIONS = (
+        ("collab_requests", "diagnostics", "TEXT NOT NULL DEFAULT '[]'"),
+        ("collab_exchanges", "expiry", "REAL NOT NULL DEFAULT 1e18"),
+        ("collab_sessions", "exchange_budget", "INTEGER"),
+        ("collab_sessions", "exchange_seconds", "INTEGER"),
+        ("collab_scope", "excluded", "TEXT NOT NULL DEFAULT '[]'"),
+    )
+
+    def _add_columns(self, db: sqlite3.Connection) -> None:
+        for table, column, definition in self._MIGRATIONS:
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     @contextmanager
     def _transaction(self, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:
@@ -107,7 +217,7 @@ class State:
             (f"session_root:{root_ts}", "1"),
         )
 
-    def claim(self, event: Incoming) -> Decision:
+    def claim(self, event: Incoming, *, collab: bool = False) -> Decision:
         root = event.root_ts
         with self._transaction() as db:
             claim = db.execute(
@@ -119,6 +229,7 @@ class State:
 
             operation_id = _operation_id("event", event.key)
             if event.actor == "owner":
+                self._stop_autoresume(db, root)
                 if event.intent == "wake":
                     self._reset(db, root)
                     return Decision("run", root, True, operation_id=operation_id)
@@ -128,7 +239,7 @@ class State:
                     return Decision("run", root, True, operation_id=operation_id)
             elif event.intent == "continue":
                 return Decision("queue", root, operation_id=operation_id)
-            elif event.intent == "wake":
+            elif event.intent == "wake" and not collab:
                 spent, paused_at = db.execute(
                     "SELECT turns_spent, paused_at_claim FROM threads WHERE root_ts = ?", (root,)
                 ).fetchone() or (0, None)
@@ -145,8 +256,23 @@ class State:
                         (root, spent, None if allow_mention else claim.lastrowid),
                     )
                     if can_run:
-                        return Decision("run", root, allow_mention, operation_id=operation_id)
+                        decision = Decision("run", root, allow_mention, operation_id=operation_id)
+                    else:
+                        decision = Decision("queue", root, operation_id=operation_id)
+                    if not allow_mention:
+                        self._arm_autoresume(db, root)
+                    return decision
             return Decision("queue", root, operation_id=operation_id)
+
+    def _arm_autoresume(self, db: sqlite3.Connection, root_ts: str) -> None:
+        db.execute(
+            "INSERT INTO autoresume (root_ts, armed_at, armed_claim) "
+            "SELECT ?, ?, paused_at_claim FROM threads WHERE root_ts = ?",
+            (root_ts, time(), root_ts),
+        )
+
+    def _stop_autoresume(self, db: sqlite3.Connection, root_ts: str) -> None:
+        db.execute("DELETE FROM autoresume WHERE root_ts = ?", (root_ts,))
 
     def continue_thread(self, root_ts: str | None, *, authorized: bool = True) -> Decision:
         if not authorized:
@@ -174,7 +300,35 @@ class State:
         generation = self._reset(db, root_ts)
         return Decision("run", root_ts, True, operation_id=_operation_id("continue", root_ts, generation))
 
+    def autoresume_due(self, root_ts: str, *, delay: float) -> bool:
+        with self._transaction() as db:
+            row = db.execute("SELECT armed_at FROM autoresume WHERE root_ts = ?", (root_ts,)).fetchone()
+            if row is None:
+                return False
+            if time() - row[0] < delay:
+                return False
+            if (
+                db.execute("SELECT 1 FROM threads WHERE root_ts = ? AND paused_at_claim IS NOT NULL", (root_ts,)).fetchone()
+                is None
+            ):
+                db.execute("DELETE FROM autoresume WHERE root_ts = ?", (root_ts,))
+                return False
+            return True
+
+    def next_due_root(self, *, limit: int = 100) -> str | None:
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT a.root_ts FROM autoresume a JOIN threads t ON t.root_ts = a.root_ts "
+                "WHERE t.paused_at_claim IS NOT NULL ORDER BY a.armed_at LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return None if not rows else rows[0][0]
+
+    def collaboration(self, *, enabled: bool) -> Collaboration:
+        return Collaboration(self._path, enabled=enabled)
+
     def _reset(self, db: sqlite3.Connection, root_ts: str) -> int:
+        db.execute("DELETE FROM autoresume WHERE root_ts = ?", (root_ts,))
         return db.execute(
             """
             INSERT INTO threads (root_ts, reset_generation) VALUES (?, 1)
@@ -184,3 +338,65 @@ class State:
             """,
             (root_ts,),
         ).fetchone()[0]
+
+    def mark_pending(self, session: int, correlation: str, prompt: str, reply_ts: str, question: str = "") -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO collab_pending (session, correlation, prompt, reply_ts, question) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT (session) DO UPDATE SET correlation = excluded.correlation, prompt = excluded.prompt, "
+                "reply_ts = excluded.reply_ts, question = excluded.question",
+                (session, correlation, prompt, reply_ts, question),
+            )
+
+    def pending_sessions(self) -> list[tuple[int, dict]]:
+        with self._transaction() as db:
+            rows = db.execute(
+                "SELECT session, correlation, prompt, reply_ts, question FROM collab_pending ORDER BY session"
+            ).fetchall()
+        return [
+            (
+                row[0],
+                {"correlation": row[1], "prompt": row[2], "reply_ts": row[3], "question": row[4]},
+            )
+            for row in rows
+        ]
+
+    def answer_pending(self, session: int, reply: str) -> tuple[int, str] | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT correlation, reply_ts, question FROM collab_pending WHERE session = ?", (session,)
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
+        with self.collaboration(enabled=True) as collab:
+            collab.record_reply(session, row[1], reply, correlation=row[0])
+        return session, row[2]
+
+    def stage_deliveries(self, deliveries: list[tuple[str, str, dict]], *, fallback_thread: str) -> None:
+        with self._transaction() as db:
+            for key, text, payload in deliveries:
+                thread_ts = payload.get("thread_ts") or fallback_thread
+                cursor = db.execute(
+                    "INSERT INTO collab_dedup (kind, value) VALUES ('delivery', ?) ON CONFLICT DO NOTHING", (key,)
+                )
+                if cursor.rowcount != 1 or not thread_ts:
+                    continue
+                db.execute(
+                    "INSERT INTO collab_delivery (key, channel, thread_ts, text) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET text = excluded.text",
+                    (key, self._channel, thread_ts, text),
+                )
+                if payload.get("session") is not None and key.startswith("terminal:"):
+                    db.execute("DELETE FROM collab_pending WHERE session = ?", (payload["session"],))
+
+    def outbox(self) -> list[tuple[str, str, str, str]]:
+        with self._transaction() as db:
+            return [
+                tuple(row)
+                for row in db.execute("SELECT key, channel, thread_ts, text FROM collab_delivery ORDER BY rowid").fetchall()
+            ]
+
+    def posted(self, key: str) -> None:
+        with self._transaction() as db:
+            db.execute("DELETE FROM collab_delivery WHERE key = ?", (key,))

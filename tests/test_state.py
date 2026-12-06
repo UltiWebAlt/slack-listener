@@ -226,6 +226,18 @@ class StateTests(unittest.TestCase):
         self.assertEqual(refused.kind, "none")
         self.assertEqual(state.claim(self.event()).kind, "queue")
 
+    def test_exhausted_thread_arms_autoresume_until_it_is_continued(self):
+        state = State(self.path, 1)
+        root = "9.000001"
+        self.assertEqual(state.claim(self.event(root)).kind, "run")
+        self.assertEqual(state.claim(self.event(root)).kind, "queue")
+        self.assertEqual(state.claim(self.event(root)).kind, "queue")
+        self.assertEqual(state.next_due_root(), root)
+        self.assertFalse(state.autoresume_due(root, delay=10.0))
+        self.assertTrue(state.autoresume_due(root, delay=0.0))
+        self.assertEqual(state.continue_thread(root).kind, "run")
+        self.assertIsNone(state.next_due_root())
+
     def test_chatgpt_cannot_reset_a_paused_thread(self):
         state = State(self.path, 1)
         state.claim(self.event())

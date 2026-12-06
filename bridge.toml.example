@@ -10,3 +10,5 @@ service_file = "~/.local/state/opencode/service.json"
 state_path = ".bridge/state.db"
 control_socket = ".bridge/control.sock"
 max_bot_turns = 10
+# Collaborative diagnostic sessions (bounded: 5 exchanges, 5 minutes, read-only).
+collab_enabled = false

@@ -16,7 +16,9 @@ class BridgeConfig:
     state_path: Path
     control_socket: Path
     max_bot_turns: int
+    polling_interval_seconds: int = 5
     delegated_app_ids: tuple[str, ...] = ()
+    collab_enabled: bool = False
 
 
 def _required_text(values: dict, field: str) -> str:
@@ -41,10 +43,20 @@ def load_config(path: Path) -> BridgeConfig:
 
     cap = values.get("max_bot_turns")
     delegated = values.get("delegated_app_ids", ())
+    poll_interval = values.get("polling_interval_seconds", 5)
+    collab_enabled = values.get("collab_enabled", False)
     if type(cap) is not int or cap <= 0:
         raise ValueError("max_bot_turns must be a positive integer")
-
-    text = {field: _required_text(values, field) for field in sorted(config_fields - {"max_bot_turns", "delegated_app_ids"})}
+    if type(collab_enabled) is not bool:
+        raise ValueError("collab_enabled must be a boolean")
+    if type(poll_interval) is not int or poll_interval <= 0:
+        raise ValueError("polling_interval_seconds must be a positive integer")
+    text = {
+        field: _required_text(values, field)
+        for field in sorted(
+            config_fields - {"max_bot_turns", "polling_interval_seconds", "delegated_app_ids", "collab_enabled"}
+        )
+    }
     if not re.fullmatch(r"T[A-Z0-9]+", text["workspace_id"]):
         raise ValueError("workspace_id must be a Slack workspace ID")
     if not re.fullmatch(r"[CG][A-Z0-9]+", text["channel_id"]):
@@ -80,4 +92,6 @@ def load_config(path: Path) -> BridgeConfig:
         control_socket=control_socket,
         max_bot_turns=cap,
         delegated_app_ids=tuple(delegated),
+        polling_interval_seconds=poll_interval,
+        collab_enabled=collab_enabled,
     )

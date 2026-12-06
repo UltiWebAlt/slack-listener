@@ -43,6 +43,12 @@ class ActorAttributionTests(unittest.TestCase):
             Incoming("TTEST:CTEST:100.000001", "100.000001", "hello", "owner", "queue", False),
         )
 
+    def test_attribution_is_recorded_for_diagnostics(self):
+        human = classify(self.body(), self.cfg, "USELF", "BSELF")
+        self.assertEqual((human.source, human.app_id, human.user_id), ("event", None, "UOWNER"))
+        chatgpt = classify(self.body({"app_id": "ACHATGPT"}), self.cfg, "USELF", "BSELF")
+        self.assertEqual((chatgpt.source, chatgpt.app_id, chatgpt.user_id), ("event", "ACHATGPT", "UOWNER"))
+
     def test_owner_with_assistant_app_attribution_is_not_human(self):
         body = self.body({"app_id": "AASSISTANT", "text": "<@USELF> deploy now"})
         self.assertIsNone(classify(body, self.cfg, "USELF", "BSELF"))

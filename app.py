@@ -7,6 +7,7 @@ from typing import Any
 from bridge.config import BridgeConfig, load_config
 from bridge.control import serve_control
 from bridge.discovery import discover
+from bridge.history import HistoryPoller, WebApiHistory
 from bridge.resilient import ResilientClient
 from bridge.service import Bridge, create_app, slack_post_reply
 from bridge.state import State
@@ -14,13 +15,15 @@ from bridge.state import State
 
 def build_bridge(app, config: BridgeConfig) -> Bridge:
     identity = app.client.auth_test()
+    poller = HistoryPoller(WebApiHistory(app.client)) if config.collab_enabled else None
     return Bridge(
-        state=State(config.state_path, config.max_bot_turns),
+        state=State(config.state_path, config.max_bot_turns, channel_id=config.channel_id),
         client=ResilientClient(config.service_file, config.session_id, discover=discover),
         config=config,
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
         post_reply=slack_post_reply(app.client),
+        poller=poller,
     )
 
 
@@ -55,8 +58,12 @@ def main() -> None:
     app, bridge = build_app(config)
     bridge.ping()
     logging.getLogger(__name__).info("verified OpenCode session %s", config.session_id)
-    with serve_control(config.control_socket, bridge):
-        _socket_mode_handler()(app, os.environ["SLACK_APP_TOKEN"]).start()
+    bridge.start()
+    try:
+        with serve_control(config.control_socket, bridge):
+            _socket_mode_handler()(app, os.environ["SLACK_APP_TOKEN"]).start()
+    finally:
+        bridge.stop()
 
 
 if __name__ == "__main__":
