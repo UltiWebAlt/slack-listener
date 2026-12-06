@@ -18,8 +18,8 @@ Slack skills are pre-installed in `.agents/skills` (and `.claude/skills` for Cla
 
 Where read-only diagnostic evidence lives. Update this section whenever ChatGPT or Randy identifies a new source.
 
-- **Lens** — `http://127.0.0.1:4318/v1` (Lens API; holds routing-decision telemetry, confidence scores, escalation reasons). `POST /v1/traces` is an OTLP write sink (200). `GET /v1/traces` and `GET /v1/models` return `401 Invalid Lens credential`, so a read-scoped token is still needed. The read route for routing decisions is **not yet confirmed** — add it here once known.
-- **LiteLLM gateway** — `http://127.0.0.1:4000/v1`. `GET /v1/models` works with `$LITELLM_OPENCODE_KEY`. `/v1/telemetry` does not exist (404).
+- **Lens** — `http://127.0.0.1:4318/v1` (Lens API; holds routing-decision telemetry, confidence scores, escalation reasons). `POST /v1/traces` is an OTLP write sink (200). `GET /v1/traces` returns `401 Invalid Lens credential` with the current token, so a read-scoped Lens token is still needed. Lens does **not** serve model listings — `GET /v1/models` on 4318 returns 401 because that route belongs to the LiteLLM gateway on port 4000, not Lens. The Lens read route for routing decisions is **not yet confirmed** — add it here once known.
+- **LiteLLM gateway** — `http://127.0.0.1:4000/v1`. This is the only place `/v1/models` lives: `GET /v1/models` returns 200 with `$LITELLM_OPENCODE_KEY`. `/v1/telemetry` does not exist (404).
 - **Switchyard** — no endpoint or code location confirmed yet.
 
 ## Before you finish
