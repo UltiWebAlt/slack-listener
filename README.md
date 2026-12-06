@@ -18,10 +18,10 @@ This Bolt for Python app connects one Slack channel to one dedicated OpenCode se
    cp bridge.toml.example bridge.toml
    ```
 
-3. Replace every `replace-with-*` placeholder in `bridge.toml`. The file holds Slack IDs, the dedicated OpenCode session ID, the OpenCode base URL, the state path, the control socket path, and `max_bot_turns`. Relative paths are resolved from the configuration file's directory.
+3. Replace every `replace-with-*` placeholder in `bridge.toml`. Set `service_file` to the OpenCode service discovery file, which supplies the server URL and credentials, and `session_id` to the dedicated session. Relative paths are resolved from the configuration file's directory.
 4. Set the required secrets in the process environment. Use names only in documentation and configuration; never write values into `bridge.toml`, source, tests, or logs.
-5. Start the bridge with `python3 app.py`, or with `slack run` when using the Slack CLI.
-6. Start the OpenCode server and the dedicated bridge session.
+5. Start the OpenCode service and create the dedicated bridge session before starting the bridge.
+6. Start the bridge with `.venv/bin/python app.py` or use the [systemd user unit](deploy/README.md).
 
 ### Environment secrets
 
@@ -29,7 +29,6 @@ This Bolt for Python app connects one Slack channel to one dedicated OpenCode se
 | --- | --- |
 | `SLACK_BOT_TOKEN` | Bot OAuth token used by Bolt. |
 | `SLACK_APP_TOKEN` | App-level token used by Socket Mode. |
-| `OPENCODE_PASSWORD` | Optional password for the OpenCode server's Basic auth. Leave unset when the server does not require it. |
 
 Optional non-secret environment variables:
 
@@ -107,7 +106,13 @@ The manifest keeps the public `message.channels` subscription and does not reque
 
 ## ChatGPT bot
 
-The configured ChatGPT bot must send an explicit mention of the bridge bot for each of its turns. Plain ChatGPT text, including plain `continue`, is queued as ordinary inbox input and cannot start or resume a run. The bridge checks the configured bot ID and user ID before treating a message as a ChatGPT turn.
+In ordinary bridge mode, the configured ChatGPT app must mention the bridge bot to start a run. The bridge identifies incoming ChatGPT messages by `chatgpt_app_id` and uses `chatgpt_user_id` for outbound mentions.
+
+## Diagnostic collaboration
+
+Set `collab_enabled = true` to enable the bounded read-only collaboration workflow. The owner starts it with a top-level message that names the diagnostic scope. ChatGPT replies in the same Slack thread within that scope.
+
+Each collaboration request is one Slack message with the configured ChatGPT mention followed by one fenced JSON envelope. The envelope contains the correlation ID, authorized scope, exchange number, budget, expiry and one copy of the diagnostic body. The complete message is limited to 1,500 characters by default. Set `collab_message_limit` to a lower value if needed. The bridge truncates oversized bodies before emitting JSON and rejects a delivery if the envelope cannot fit.
 
 ## Development
 

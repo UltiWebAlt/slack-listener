@@ -5,6 +5,7 @@ from dataclasses import replace
 from threading import Event, Lock, Thread
 from typing import Any
 
+from bridge.collab_format import frame_delivery
 from bridge.config import BridgeConfig
 from bridge.events import Incoming, classify, classify_polled
 from bridge.history import HistoryPoller, SlackMessage
@@ -209,8 +210,10 @@ class Bridge:
                 self._state.fail_pending(session, "empty reply")
                 logger.warning("collaboration run produced no reply for session %s", session)
                 continue
-            self._state.answer_pending(session, reply)
-            self._flush()
+            with self._lock:
+                self._state.answer_pending(session, reply)
+                self._flush()
+
     def _poll(self) -> None:
         if self._poller is None:
             return
@@ -256,8 +259,17 @@ class Bridge:
     def _flush(self) -> None:
         if not self._config.collab_enabled:
             return
+        with self._state.collaboration(enabled=True) as collab:
+            deliveries = collab.drain()
+        for delivery in deliveries:
+            self._state.stage_collaboration(
+                [(delivery.key, delivery.text or "", delivery.payload)],
+                fallback_thread=delivery.thread_ts,
+                consume=(delivery.key,),
+            )
         for key, channel, thread_ts, text in self._state.outbox():
-            self._post_reply(channel, thread_ts, text)
+            framed = frame_delivery(key, text, self._config.chatgpt_user_id, self._config.collab_message_limit)
+            self._post_reply(channel, thread_ts, framed)
             self._state.posted(key)
             logger.info("posted collaboration message %s to thread %s", key, thread_ts)
 

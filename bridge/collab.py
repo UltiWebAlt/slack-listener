@@ -10,7 +10,7 @@ from time import time
 from typing import Literal, Self
 
 from bridge.collab_commands import parse_response, parse_start
-from bridge.collab_format import CollabMessage, render
+from bridge.collab_format import CollabMessage, structured
 from bridge.events import Incoming
 from bridge.history import SlackMessage, format_slack_ts, parse_slack_ts
 
@@ -247,7 +247,7 @@ class Collaboration:
         )
         self._queue(
             f"envelope:{request.session}:{request.correlation_id}",
-            render(message),
+            structured(message),
             thread_ts=request.root_ts,
             payload={"session": request.session, "correlation": request.correlation_id},
         )
@@ -273,7 +273,7 @@ class Collaboration:
         )
         self._queue(
             f"terminal:{active.session}",
-            render(message),
+            structured(message),
             thread_ts=active.root_ts,
             payload={"session": active.session, "outcome": outcome},
         )

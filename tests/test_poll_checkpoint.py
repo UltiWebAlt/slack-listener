@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -107,8 +108,8 @@ class PollCheckpointTests(unittest.TestCase):
         with self.state.collaboration(enabled=True) as collab:
             return collab.checkpoint()
 
-    def outbox_texts(self):
-        return [row[3] for row in self.state.outbox()]
+    def posted_envelopes(self):
+        return [json.loads(text.splitlines()[-2]) for _, _, text in self.post.calls]
 
     def test_uses_exact_session_checkpoint_string(self):
         self.start()
@@ -148,13 +149,13 @@ class PollCheckpointTests(unittest.TestCase):
         bridge = self.bridge(poller)
         bridge._cycle()
         bridge._cycle()
-        in_thread = [text for text in self.outbox_texts() if "found it" in text]
+        in_thread = [envelope for envelope in self.posted_envelopes() if envelope["exchange"] == 2]
         self.assertEqual(len(in_thread), 1)
+        self.assertIn("found it", in_thread[0]["body"])
         self.assertEqual(self.state.pending_sessions(), [])
         self.assertNotEqual(self.client.runs[-1][1], "collabC1" + self.request.correlation_id)
-        self.assertTrue(any("found it" in text for text in self.outbox_texts()))
         self.assertEqual(len(self.client.runs), 2)
-        self.assertFalse(any("out_of_scope" in text for text in self.outbox_texts()))
+        self.assertEqual([envelope["opencode_collab"] for envelope in self.posted_envelopes()], ["request", "request"])
         self.assertEqual(self.checkpoint(), "1796589480.000001")
 
     def test_redelivered_page_is_deduplicated(self):
@@ -166,5 +167,5 @@ class PollCheckpointTests(unittest.TestCase):
         poller.page = page
         poller.advanced = "1796589480.000001"
         bridge._cycle()
-        in_thread = [text for text in self.outbox_texts() if "found it" in text]
+        in_thread = [envelope for envelope in self.posted_envelopes() if envelope["exchange"] == 2]
         self.assertEqual(len(in_thread), 1)

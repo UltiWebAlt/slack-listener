@@ -1,6 +1,9 @@
 import json
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from datetime import UTC, datetime
+from typing import Literal
+
+from bridge.collab_commands import USER_ID
 
 DIAGNOSTIC_LABELS = {
     "lens": "Lens read-only diagnostics",
@@ -8,17 +11,20 @@ DIAGNOSTIC_LABELS = {
     "switchyard": "Switchyard read-only diagnostics",
 }
 
-DISPLAY_HEADERS = {
-    "request": "collab request",
-    "ack": "collab acknowledge",
-    "terminate": "collab terminate",
-    "error": "collab error",
-}
+MAX_COLLAB_MESSAGE_CHARS = 1500
+_FENCE_OPEN = "```\n"
+_FENCE_CLOSE = "\n```"
+_TRUNCATED = "… [truncated]"
+_SLACK_ESCAPES = str.maketrans({char: f"\\u{ord(char):04x}" for char in "<>&`"})
+
+
+class CollabFormatError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
 class CollabMessage:
-    kind: Literal["request", "ack", "terminate", "error"]
+    kind: Literal["request", "terminate"]
     correlation: str
     exchange: int
     budget: int
@@ -27,64 +33,77 @@ class CollabMessage:
     body: str
 
 
-def _iso(timestamp: float) -> str:
-    from datetime import UTC, datetime
-
-    return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _encode(payload: dict) -> str:
+    return json.dumps(payload, separators=(",", ":"), allow_nan=False).translate(_SLACK_ESCAPES)
 
 
 def structured(message: CollabMessage) -> str:
-    return json.dumps(
+    return _encode(
         {
             "opencode_collab": message.kind,
             "correlation": message.correlation,
             "exchange": message.exchange,
             "budget": message.budget,
-            "expires_at": _iso(message.deadline),
+            "expires_at": datetime.fromtimestamp(message.deadline, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "scope": [DIAGNOSTIC_LABELS[name] for name in message.diagnostics],
             "read_only": True,
             "body": message.body,
-        },
-        indent=2,
+        }
     )
 
 
-def display(message: CollabMessage) -> str:
-    lines = [DISPLAY_HEADERS[message.kind]]
-    if message.kind != "terminate":
-        lines.append(f"exchange {message.exchange}/{message.budget}")
-        lines.append(f"scope: {', '.join(DIAGNOSTIC_LABELS[name] for name in message.diagnostics)}")
-        lines.append(f"expires: {_iso(message.deadline)}")
-    if message.body:
-        lines.append(message.body)
-    return "\n".join(lines)
+def _decode(text: str, kind: str) -> dict:
+    try:
+        payload = json.loads(text)
+        if (
+            not isinstance(payload, dict)
+            or payload.keys()
+            != {"opencode_collab", "correlation", "exchange", "budget", "expires_at", "scope", "read_only", "body"}
+            or payload["opencode_collab"] != kind
+            or not isinstance(payload["correlation"], str)
+            or (kind == "request" and not payload["correlation"])
+            or type(payload["exchange"]) is not int
+            or type(payload["budget"]) is not int
+            or not (int(kind == "request") <= payload["exchange"] <= payload["budget"] and payload["budget"] > 0)
+            or not isinstance(payload["scope"], list)
+            or (kind == "request" and not payload["scope"])
+            or any(label not in DIAGNOSTIC_LABELS.values() for label in payload["scope"])
+            or payload["read_only"] is not True
+            or not isinstance(payload["body"], str)
+        ):
+            raise ValueError
+        datetime.strptime(payload["expires_at"], "%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, TypeError) as error:
+        raise CollabFormatError(f"Invalid collaboration {kind} envelope") from error
+    return payload
 
 
-def render(message: CollabMessage) -> str:
-    return f"{display(message)}\n\n```\n{structured(message)}\n```"
-
-
-class MessageParser(Protocol):
-    def parse(self, text: str) -> CollabMessage | None: ...
-
-
-@dataclass(frozen=True)
-class FencedJsonParser:
-    def parse(self, text: str) -> CollabMessage | None:
-        opening = text.find("```")
-        if opening < 0:
-            return None
-        start = text.find("\n", opening)
-        closing = text.find("```", start + 1) if start >= 0 else -1
-        if start < 0 or closing < 0:
-            return None
-        block = text[start + 1 : closing].strip()
-        if block.startswith("json"):
-            block = block[4:].lstrip()
-        try:
-            payload = json.loads(block)
-        except ValueError:
-            return None
-        if not isinstance(payload, dict) or "opencode_collab" not in payload:
-            return None
-        return payload
+def frame_delivery(key: str, text: str, chatgpt_user_id: str, limit: int) -> str:
+    kind = {"envelope": "request", "terminal": "terminate"}.get(key.partition(":")[0])
+    if kind is None:
+        raise CollabFormatError("Unknown collaboration delivery type")
+    if kind == "request" and USER_ID.fullmatch(chatgpt_user_id) is None:
+        raise CollabFormatError("Invalid ChatGPT user ID")
+    if text.endswith(_FENCE_CLOSE):
+        text = text.removesuffix(_FENCE_CLOSE).rpartition("\n" + _FENCE_OPEN)[2]
+    payload = _decode(text, kind)
+    prefix = (f"<@{chatgpt_user_id}>\n" if kind == "request" else "") + _FENCE_OPEN
+    available = limit - len(prefix) - len(_FENCE_CLOSE)
+    body = payload["body"]
+    if len(body) > available or len(_encode(payload)) > available:
+        payload["body"] = _TRUNCATED
+        if len(_encode(payload)) > available:
+            raise CollabFormatError(f"Collaboration {kind} envelope cannot fit in {limit} characters")
+        low, high = 0, min(len(body), available)
+        while low < high:
+            middle = (low + high + 1) // 2
+            payload["body"] = body[:middle] + _TRUNCATED
+            if len(_encode(payload)) <= available:
+                low = middle
+            else:
+                high = middle - 1
+        payload["body"] = body[:low] + _TRUNCATED
+    encoded = _encode(payload)
+    if _decode(encoded, kind) != payload:
+        raise CollabFormatError(f"Collaboration {kind} envelope failed serialization validation")
+    return prefix + encoded + _FENCE_CLOSE

@@ -12,3 +12,4 @@ control_socket = ".bridge/control.sock"
 max_bot_turns = 10
 # Collaborative diagnostic sessions (bounded: 5 exchanges, 5 minutes, read-only).
 collab_enabled = false
+collab_message_limit = 1500

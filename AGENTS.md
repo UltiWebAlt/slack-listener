@@ -4,7 +4,13 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## What This Is
 
-A Python app used to listen for messages on the #agents channel in Slack.
+The Slack–OpenCode bridge connects the `#agents` channel to a dedicated OpenCode session for collaboration with ChatGPT. Read [the operating guide](./step_guide.md) for the systemd service and [the README](./README.md#diagnostic-collaboration) for the collaboration protocol.
+
+## Collaboration transport
+
+- `bridge/collab.py` tracks owner authorization, scope, exchange budget and expiry. `bridge/state.py` persists pending runs and the Slack outbox. `bridge/collab_format.py` and `bridge/service.py` own the outbound protocol and Slack delivery.
+- Investigate acceptance failures at the boundary under test. For framing, stage a deterministic report with a fixture trace ID and span count. Verify the complete Slack text, including the configured ChatGPT mention, single JSON envelope, original routing metadata and 1,500-character ceiling. Use the fixture without querying telemetry or invoking OpenCode inference.
+- Compare the Slack API response with the exact text sent by the application. For an upstream inference failure, inspect the journal and the pinned OpenCode session. The API base URL and credentials come from the configured `service_file`.
 
 ## Slack Plugin
 
@@ -36,7 +42,7 @@ Run a single module with `.venv/bin/python -m unittest tests.test_<name>`. Use t
 
 ## Before you finish
 
-Run the tests above, then `ruff check .` and `ruff format --check .`. CI runs the same on every PR. Use the system `ruff`, not `.venv/bin/ruff`.
+Run the tests above, then `node --test tests/test_cli.mjs`, `ruff check .` and `ruff format --check .`. Use the system `ruff`.
 
 ## Code Style
 
