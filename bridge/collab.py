@@ -503,6 +503,20 @@ class Collaboration:
             self._db.execute("ROLLBACK")
             raise
 
+    def close_failed_read(self, session: int, correlation: str) -> None:
+        self._db.execute("BEGIN IMMEDIATE")
+        with self._db:
+            row = self._db.execute(
+                "SELECT s.root_ts FROM collab_sessions s JOIN collab_pending p USING (session) "
+                "WHERE s.session = ? AND NOT s.fixture AND p.correlation = ? AND p.state = 'running'",
+                (session, correlation),
+            ).fetchone()
+            active = self._active(row["root_ts"]) if row else None
+            if active is None or active.session != session:
+                return
+            self._close(active, "diagnostic read failed", correlation=correlation)
+            self._db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
+
     def _record_reply_locked(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:
         self._db.execute(
             "UPDATE collab_requests SET answer_ts = ?, state = 'answered' WHERE session = ? AND correlation_id = ?",

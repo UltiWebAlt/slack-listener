@@ -9,6 +9,8 @@ from typing import Any, Protocol
 from bridge.collab_commands import TEST_COMMAND
 from bridge.collab_format import frame_delivery
 from bridge.config import BridgeConfig
+from bridge.diagnostic_executor import DiagnosticDenied
+from bridge.diagnostic_reads import DiagnosticReadError
 from bridge.events import Incoming, classify, classify_polled
 from bridge.history import HistoryPoller, SlackMessage
 from bridge.opencode import OpenCodeClient
@@ -200,6 +202,7 @@ class Bridge:
             if pending is None:
                 continue
             reply = None
+            read_failed = False
             completed = False
             with suppress(Exception):
                 if self._state.execution_authorization(session) is None:
@@ -216,14 +219,23 @@ class Bridge:
                     self._state.fail_pending(session, "authorization expired")
                     continue
                 scope, deadline = authorization
-                reply = executor.run(
-                    target,
-                    pending["prompt"],
-                    f"collab{self._config.channel_id}{pending['correlation']}",
-                    scope=scope,
-                    deadline=deadline,
-                )
+                try:
+                    reply = executor.run(
+                        target,
+                        pending["prompt"],
+                        f"collab{self._config.channel_id}{pending['correlation']}",
+                        scope=scope,
+                        deadline=deadline,
+                    )
+                except (DiagnosticReadError, DiagnosticDenied):
+                    read_failed = True
                 completed = True
+            if read_failed:
+                with self._lock, self._state.collaboration(enabled=True) as collab:
+                    collab.close_failed_read(session, pending["correlation"])
+                    self._flush()
+                logger.warning("diagnostic read failed for collaboration session %s", session)
+                continue
             if not completed:
                 self._state.fail_pending(session, "run failed")
                 logger.warning("collaboration run failed for session %s", session)

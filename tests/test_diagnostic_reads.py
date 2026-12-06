@@ -93,7 +93,7 @@ class DiagnosticReadsTests(unittest.TestCase):
 
     def test_lens_trace_summary_uses_fixed_route_and_returns_only_span_count(self):
         body = {
-            "summary": {"span_count": 7, "trace_id": "untrusted"},
+            "summary": {"span_count": 7, "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"},
             "agents": ["untrusted"],
             "spans": [{"secret": "untrusted"}],
         }
@@ -204,6 +204,13 @@ class DiagnosticReadsTests(unittest.TestCase):
                     else:
                         reads.litellm_model_count(deadline=time.time() + 10)
 
+    def test_lens_requires_the_requested_trace_id(self):
+        for summary in ({"span_count": 7}, {"span_count": 7, "trace_id": "0" * 32}):
+            with self.subTest(summary=summary), fixture_server({"summary": summary}) as server:
+                reads = self.reads(server)
+                with self.assertRaisesRegex(DiagnosticReadError, "trace ID does not match"):
+                    reads.lens_span_count("4bf92f3577b34da6a3ce929d0e0e4736", deadline=time.time() + 10)
+
     def test_deep_json_is_rejected_without_leaking_parser_errors(self):
         with fixture_server({"data": []}) as server:
             reads = self.reads(server)
@@ -220,6 +227,15 @@ class DiagnosticReadsTests(unittest.TestCase):
                 reads.lens_span_count("4bf92f3577b34da6a3ce929d0e0e4736", deadline=time.time() + 10)
         self.assertNotIn("private-lens-test-token", str(captured.exception))
         self.assertNotIn("lens-test-token", str(captured.exception))
+        self.assertEqual(len(server.request_records), 1)
+
+    def test_json_parse_failure_discards_exception_with_response_body(self):
+        with fixture_server(b'{"secret": "litellm-test-token"') as server:
+            reads = self.reads(server)
+            with self.assertRaisesRegex(DiagnosticReadError, "invalid JSON") as captured:
+                reads.litellm_model_count(deadline=time.time() + 10)
+        self.assertIsNone(captured.exception.__context__)
+        self.assertEqual(len(server.request_records), 1)
 
     def test_invalid_credentials_are_rejected(self):
         for value in ("lens\r\nInjected: true", "token with spaces", "token\x7f"):

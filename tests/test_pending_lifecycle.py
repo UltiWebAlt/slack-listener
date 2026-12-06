@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import unittest
 from pathlib import Path
@@ -5,6 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 from bridge.config import BridgeConfig
+from bridge.diagnostic_reads import DiagnosticReadError
 from bridge.events import Incoming
 from bridge.service import Bridge
 from bridge.state import State
@@ -204,6 +206,25 @@ class PendingLifecycleTests(unittest.TestCase):
             self.bridge()._answer_pending()
         self.assertNotIn("private-test-secret", "\n".join(logs.output))
         self.assertEqual(self.pending_rows(), [(1, "failed", "run failed")])
+
+    def test_diagnostic_read_error_closes_with_one_sanitized_terminal_and_no_retry(self):
+        request = self.start()
+        self.client.error = DiagnosticReadError("sensitive upstream detail")
+        bridge = self.bridge()
+        with self.assertLogs("bridge.service", level="WARNING") as logs:
+            bridge._answer_pending()
+            bridge._answer_pending()
+        self.assertNotIn("sensitive upstream detail", "\n".join(logs.output))
+        self.assertEqual(len(self.executor.calls), 1)
+        self.assertEqual(self.pending_rows(), [])
+        self.assertEqual(len(self.post.calls), 1)
+        terminal = json.loads(self.post.calls[0][2].splitlines()[1])
+        self.assertEqual(terminal["opencode_collab"], "terminate")
+        self.assertEqual(terminal["correlation"], request.correlation_id)
+        self.assertEqual(terminal["body"], "reason: diagnostic read failed")
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions").fetchone()[0], "closed")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0], 0)
 
     def test_disabled_bridge_never_submits_pending_diagnostics_or_shell_requests(self):
         self.start()

@@ -38,6 +38,9 @@ class DiagnosticReads:
         span_count = summary.get("span_count") if isinstance(summary, dict) else None
         if type(span_count) is not int or span_count < 0:
             raise DiagnosticReadError("Lens response has an invalid summary")
+        returned_id = summary.get("trace_id")
+        if not isinstance(returned_id, str) or returned_id.lower() != trace_id.lower():
+            raise DiagnosticReadError("Lens response trace ID does not match the request")
         return span_count
 
     def litellm_model_count(self, *, deadline: float) -> int:
@@ -113,10 +116,7 @@ class DiagnosticReads:
                     raise DiagnosticReadError("Diagnostic endpoint returned an invalid content type")
                 content_length = response.getheader("Content-Length", None)
                 if content_length is not None:
-                    try:
-                        declared_size = int(content_length)
-                    except ValueError:
-                        raise DiagnosticReadError("Diagnostic endpoint returned an invalid content length") from None
+                    declared_size = _content_length(content_length)
                     if declared_size < 0 or declared_size > _MAX_RESPONSE_BYTES:
                         raise DiagnosticReadError("Diagnostic response exceeded the size limit")
 
@@ -132,18 +132,32 @@ class DiagnosticReads:
                     raise DiagnosticReadError("Diagnostic response exceeded the size limit")
                 if response.length not in (None, 0):
                     raise DiagnosticReadError("Diagnostic response was truncated")
-                try:
-                    return json.loads(content)
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    raise DiagnosticReadError("Diagnostic endpoint returned invalid JSON") from None
+                return _parse_json(content)
         except DiagnosticReadError:
             raise
         except (OSError, http.client.HTTPException, TimeoutError, OverflowError):
-            if time.monotonic() >= request_deadline:
-                raise DiagnosticReadError("Diagnostic request deadline expired") from None
-            raise DiagnosticReadError("Diagnostic endpoint request failed") from None
+            pass
         finally:
             connection.close()
+        if time.monotonic() >= request_deadline:
+            raise DiagnosticReadError("Diagnostic request deadline expired")
+        raise DiagnosticReadError("Diagnostic endpoint request failed")
+
+
+def _content_length(text: str) -> int:
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    raise DiagnosticReadError("Diagnostic endpoint returned an invalid content length")
+
+
+def _parse_json(content: bytearray) -> Any:
+    try:
+        return json.loads(content)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        pass
+    raise DiagnosticReadError("Diagnostic endpoint returned invalid JSON")
 
 
 def _credential(value: str | None) -> str | None:

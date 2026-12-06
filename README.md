@@ -141,6 +141,8 @@ From the configured human owner’s Slack account, post `collab test` as a top-l
 
 The bridge accepts the correlated answer only through Slack thread history. It stores the response and closes the session in one transaction, then posts a terminal envelope containing `reason: transport test passed` and the original correlation ID. The journal records the session number and root thread at startup of the test, the request delivery, receipt through polling and terminal delivery. The existing Slack app needs channel history access for `conversations.replies`.
 
+On December 6, 2026, the live test passed on deployment `1c1ec23`. Session 15 used correlation `0d086ae079d93cb7` and completed one of one exchanges in about 65 seconds. SQLite recorded one answered request, one exchange and one terminal record with `transport test passed`. The journal confirmed request delivery, a polled reply and terminal delivery. SQLite integrity and foreign-key checks passed. The closed session had no pending rows, execution binding, queued delivery or polling target. ChatGPT independently verified the Slack thread and automation execution, with no duplicate response observed.
+
 ## Development
 
 ```sh
