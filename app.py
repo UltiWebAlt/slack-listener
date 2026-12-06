@@ -28,11 +28,7 @@ def build_bridge(
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
         post_reply=slack_post_reply(app.client),
-        poller=(
-            HistoryPoller(WebApiHistory(app.client))
-            if config.collab_enabled and collaboration_executor is not None
-            else None
-        ),
+        poller=HistoryPoller(WebApiHistory(app.client)),
         collaboration_executor=collaboration_executor,
     )
 

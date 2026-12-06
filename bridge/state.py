@@ -172,10 +172,12 @@ class State:
     _MIGRATIONS = (
         ("collab_requests", "diagnostics", "TEXT NOT NULL DEFAULT '[]'"),
         ("collab_exchanges", "expiry", "REAL NOT NULL DEFAULT 1e18"),
+        ("collab_exchanges", "answer", "TEXT"),
         ("collab_sessions", "exchange_budget", "INTEGER"),
         ("collab_sessions", "exchange_seconds", "INTEGER"),
         ("collab_sessions", "init_ts", "TEXT"),
         ("collab_sessions", "execution_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("collab_sessions", "fixture", "INTEGER NOT NULL DEFAULT 0"),
         ("collab_pending", "state", "TEXT NOT NULL DEFAULT 'queued'"),
         ("collab_scope", "excluded", "TEXT NOT NULL DEFAULT '[]'"),
     )
@@ -346,8 +348,8 @@ class State:
             ).fetchall()
             return None if not rows else rows[0][0]
 
-    def collaboration(self, *, enabled: bool) -> Collaboration:
-        return Collaboration(self._path, enabled=enabled)
+    def collaboration(self, *, enabled: bool, fixture_only: bool = False) -> Collaboration:
+        return Collaboration(self._path, enabled=enabled, fixture_only=fixture_only)
 
     def _reset(self, db: sqlite3.Connection, root_ts: str) -> int:
         db.execute("DELETE FROM autoresume WHERE root_ts = ?", (root_ts,))
@@ -376,7 +378,8 @@ class State:
             rows = db.execute(
                 "SELECT session, correlation, prompt, reply_ts, question FROM collab_pending "
                 "WHERE state = 'queued' AND session IN "
-                "(SELECT session FROM collab_sessions WHERE execution_version = 1 AND state = 'open' AND deadline > ?) "
+                "(SELECT session FROM collab_sessions "
+                "WHERE execution_version = 1 AND NOT fixture AND state = 'open' AND deadline > ?) "
                 "ORDER BY session",
                 (time(),),
             ).fetchall()
@@ -470,11 +473,16 @@ class State:
             for key in consume:
                 db.execute("DELETE FROM collab_monitor WHERE event_key = ?", (key,))
 
-    def outbox(self) -> list[tuple[str, str, str, str]]:
+    def outbox(self, *, fixture_only: bool = False) -> list[tuple[str, str, str, str]]:
         with self._transaction() as db:
             return [
                 tuple(row)
-                for row in db.execute("SELECT key, channel, thread_ts, text FROM collab_delivery ORDER BY rowid").fetchall()
+                for row in db.execute(
+                    "SELECT key, channel, thread_ts, text FROM collab_delivery d WHERE NOT ? OR EXISTS ("
+                    "SELECT 1 FROM collab_sessions s WHERE s.fixture AND s.root_ts = d.thread_ts"
+                    ") ORDER BY d.rowid",
+                    (fixture_only,),
+                )
             ]
 
     def posted(self, key: str) -> None:

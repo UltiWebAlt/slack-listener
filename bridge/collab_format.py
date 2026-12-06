@@ -3,12 +3,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from bridge.collab_commands import USER_ID
+from bridge.collab_commands import TEST_SCOPE, USER_ID
 
 DIAGNOSTIC_LABELS = {
     "lens": "Lens read-only diagnostics",
     "litellm": "LiteLLM read-only diagnostics",
     "switchyard": "Switchyard read-only diagnostics",
+    TEST_SCOPE: "Synthetic Lens fixture only",
 }
 
 MAX_COLLAB_MESSAGE_CHARS = 1500

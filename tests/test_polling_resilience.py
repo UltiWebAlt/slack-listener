@@ -67,7 +67,7 @@ class PollFedState:
     def pending_sessions(self):
         return ()
 
-    def outbox(self):
+    def outbox(self, *, fixture_only=False):
         return ()
 
     def next_due_root(self):
@@ -76,7 +76,7 @@ class PollFedState:
     def last_stop(self):
         return None
 
-    def collaboration(self, enabled=True):
+    def collaboration(self, *, enabled=True, fixture_only=False):
         return self.collab
 
     def monitor_claimed(self, ts):

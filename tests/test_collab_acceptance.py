@@ -1,9 +1,13 @@
 import json
 import sqlite3
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from app import build_bridge
 from bridge.collab_commands import response_text
 from bridge.config import BridgeConfig
 from bridge.diagnostic_executor import DiagnosticExecutor
@@ -54,6 +58,25 @@ class FixtureSlack:
 
     def __call__(self, channel, thread_ts, text):
         self.posts.append((channel, thread_ts, text))
+
+
+class TransportSlack:
+    def __init__(self):
+        self.posts = []
+        self.replies = []
+        self.history_calls = []
+
+    def auth_test(self):
+        return {"team_id": "TTEST", "user_id": "UBRIDGE", "bot_id": "BBRIDGE"}
+
+    def chat_postMessage(self, **message):
+        self.posts.append(message)
+        return {"ok": True}
+
+    def api_call(self, method, *, http_verb, params):
+        self.history_calls.append((method, http_verb, params))
+        messages = self.replies if method == "conversations.replies" else []
+        return {"ok": True, "messages": messages}
 
 
 class CollaborationTransportAcceptanceTests(unittest.TestCase):
@@ -224,3 +247,155 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveFixtureCommandTests(unittest.TestCase):
+    root = "1796589471.000001"
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name)
+        self.config = BridgeConfig(
+            workspace_id="TTEST",
+            channel_id="C1",
+            owner_user_id="UOWNER",
+            chatgpt_app_id="ACHATGPT",
+            chatgpt_user_id="UCHATGPT",
+            session_id="ses_interactive",
+            service_file=path / "service.json",
+            state_path=path / "state.sqlite3",
+            control_socket=path / "control.sock",
+            max_bot_turns=3,
+        )
+        self.slack = TransportSlack()
+        self.bridge = self.build_bridge()
+
+    def build_bridge(self):
+        with patch("app.ResilientClient", return_value=object()):
+            return build_bridge(SimpleNamespace(client=self.slack), self.config)
+
+    def send(self, **fields):
+        event = {"type": "message", "channel": "C1", "ts": self.root, "user": "UOWNER", "text": "collab test"}
+        self.bridge.handle(self.event_body(event | fields))
+
+    def event_body(self, event):
+        return {"team_id": "TTEST", "api_app_id": "ABRIDGE", "event_id": "EvTest", "event": event}
+
+    def rows(self, sql):
+        with sqlite3.connect(self.config.state_path) as db:
+            return db.execute(sql).fetchall()
+
+    def request(self):
+        posted = self.slack.posts[0]
+        self.assertEqual((posted["channel"], posted["thread_ts"]), ("C1", self.root))
+        mention, opening, envelope, closing = posted["text"].splitlines()
+        self.assertEqual((mention, opening, closing), ("<@UCHATGPT>", "```", "```"))
+        self.assertLessEqual(len(posted["text"]), 1500)
+        return json.loads(envelope)
+
+    def reply(self, request, ts, *, correlation=None, app_id="ACHATGPT", body="The synthetic Lens trace has 7 spans."):
+        return {
+            "type": "message",
+            "subtype": "bot_message",
+            "user": "UCHATGPT",
+            "app_id": app_id,
+            "bot_id": "BCHATGPT",
+            "ts": ts,
+            "thread_ts": self.root,
+            "text": response_text(request["session"], correlation or request["correlation"], "answer", body),
+        }
+
+    def test_owner_only_exact_top_level_fixture_command(self):
+        self.send(user="UOTHER")
+        self.send(bot_id="BSPOOF")
+        self.send(app_id="ACHATGPT")
+        self.send(thread_ts="1796589470.000001")
+        self.send(text="collab test <@UBRIDGE> run a command")
+        self.assertEqual(self.slack.posts, [])
+        self.assertEqual(self.rows("SELECT session FROM collab_sessions"), [])
+
+        self.config = replace(self.config, collab_enabled=True)
+        self.bridge = self.build_bridge()
+        self.send(text="collab start Lens trace 4bf92f3577b34da6a3ce929d0e0e4736")
+        self.assertIn("restricted OpenCode execution is unavailable", self.slack.posts[0]["text"])
+        self.assertEqual(self.rows("SELECT session FROM collab_sessions"), [])
+
+    def test_poll_only_one_exchange_survives_restart(self):
+        self.send()
+        self.send()
+        self.assertEqual(len(self.slack.posts), 1)
+        request = self.request()
+        self.assertEqual(request["opencode_collab"], "request")
+        self.assertEqual((request["exchange"], request["budget"]), (1, 1))
+        self.assertEqual(request["scope"], ["Synthetic Lens fixture only"])
+        self.assertRegex(request["correlation"], r"^[0-9a-f]{16}$")
+        self.assertRegex(request["expires_at"], r"^\d{4}-\d{2}-\d{2}T.*Z$")
+        self.assertIn("4bf92f3577b34da6a3ce929d0e0e4736 has 7 spans", request["body"])
+        self.assertIn("how many spans", request["body"])
+        self.assertEqual(self.rows("SELECT state, exchange_budget, fixture FROM collab_sessions"), [("open", 1, 1)])
+
+        self.bridge = self.build_bridge()
+        valid = self.reply(request, "1796589475.000001")
+        self.bridge.handle(self.event_body(valid | {"channel": "C1"}))
+        self.assertEqual(self.rows("SELECT answer FROM collab_exchanges"), [])
+        self.slack.replies = [
+            self.reply(request, "1796589472.000001", app_id="ASPOOF"),
+            self.reply(request, "1796589473.000001", correlation="0" * 16),
+            self.reply(request, "1796589474.000001", body="LiteLLM models"),
+        ]
+        self.bridge._cycle()
+        self.assertEqual(self.rows("SELECT answer FROM collab_exchanges"), [])
+        self.slack.replies.append(valid)
+        self.bridge._cycle()
+        self.bridge._cycle()
+
+        self.assertIn(
+            ("conversations.replies", "GET", {"channel": "C1", "ts": self.root, "limit": 200, "oldest": self.root}),
+            self.slack.history_calls,
+        )
+        self.assertEqual(self.rows("SELECT state FROM collab_sessions"), [("closed",)])
+        self.assertEqual(
+            self.rows("SELECT correlation_id, answer FROM collab_exchanges"),
+            [(request["correlation"], "The synthetic Lens trace has 7 spans.")],
+        )
+        self.assertEqual(self.rows("SELECT * FROM collab_pending"), [])
+        self.assertEqual(self.rows("SELECT * FROM collab_execution_sessions"), [])
+        self.assertEqual(len(self.slack.posts), 2)
+        terminal = json.loads(self.slack.posts[1]["text"].splitlines()[1])
+        self.assertEqual(terminal["opencode_collab"], "terminate")
+        self.assertEqual(terminal["correlation"], request["correlation"])
+        self.assertEqual((terminal["exchange"], terminal["budget"]), (1, 1))
+        self.assertEqual(terminal["body"], "reason: transport test passed")
+
+    def test_exchange_and_terminal_roll_back_together(self):
+        self.send()
+        self.slack.replies = [self.reply(self.request(), "1796589472.000001")]
+        with sqlite3.connect(self.config.state_path) as db:
+            db.execute(
+                "CREATE TRIGGER reject_fixture_close BEFORE INSERT ON collab_terminal "
+                "BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END"
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture write failed"):
+            self.bridge._cycle()
+        self.assertEqual(self.rows("SELECT state FROM collab_requests"), [("outstanding",)])
+        self.assertEqual(self.rows("SELECT state FROM collab_sessions"), [("open",)])
+        self.assertEqual(self.rows("SELECT answer FROM collab_exchanges"), [])
+        self.assertEqual(len(self.slack.posts), 1)
+
+        with sqlite3.connect(self.config.state_path) as db:
+            db.execute("DROP TRIGGER reject_fixture_close")
+        self.bridge._cycle()
+        self.assertEqual(self.rows("SELECT outcome FROM collab_terminal"), [("transport test passed",)])
+        self.assertEqual(len(self.slack.posts), 2)
+
+    def test_expiration_rejects_late_history_response(self):
+        self.send()
+        self.slack.replies = [self.reply(self.request(), "1796589472.000001")]
+        with sqlite3.connect(self.config.state_path) as db:
+            db.execute("UPDATE collab_sessions SET deadline = 0")
+        self.bridge._cycle()
+        self.assertEqual(self.rows("SELECT answer FROM collab_exchanges"), [])
+        self.assertEqual(self.rows("SELECT outcome FROM collab_terminal"), [("expired",)])
+        self.assertEqual(self.slack.history_calls, [])
+        self.assertEqual(len(self.slack.posts), 2)

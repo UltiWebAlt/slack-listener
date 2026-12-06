@@ -6,6 +6,7 @@ from contextlib import suppress
 from threading import Event, Lock, Thread
 from typing import Any, Protocol
 
+from bridge.collab_commands import TEST_COMMAND
 from bridge.collab_format import frame_delivery
 from bridge.config import BridgeConfig
 from bridge.events import Incoming, classify, classify_polled
@@ -23,7 +24,7 @@ _CHOOSE_PROMPT = "Multiple threads are paused. Continue one by thread ID:\n{choi
 _AUTORESUME_SECONDS = 10.0
 
 _COLLAB_UNAVAILABLE = "Collaboration is disabled because restricted OpenCode execution is unavailable."
-_COLLAB_COMMAND = re.compile(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+(?:start|answer|terminate)\b", re.IGNORECASE)
+_COLLAB_COMMAND = re.compile(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+(start|answer|terminate|test)\b", re.IGNORECASE)
 
 
 class RestrictedCollaborationExecutor(Protocol):
@@ -73,6 +74,7 @@ class Bridge:
         self._post_reply = post_reply
         self._poller = poller
         self._collaboration_executor = collaboration_executor
+        self._diagnostics_enabled = config.collab_enabled and collaboration_executor is not None
         if config.collab_enabled and collaboration_executor is None:
             logger.warning(_COLLAB_UNAVAILABLE)
         self._lock = Lock()
@@ -92,13 +94,23 @@ class Bridge:
         event = classify_message()
         if event is None:
             return
-        if event.actor == "chatgpt" and (self._config.collab_enabled or _COLLAB_COMMAND.match(event.text)):
-            if self._config.collab_enabled and self._collaboration_executor is not None:
-                with self._lock, self._state.collaboration(enabled=True) as collab:
-                    self._collaborate(collab, event)
-                    self._flush()
-            return
         with self._lock:
+            if event.actor == "chatgpt":
+                if self._diagnostics_enabled:
+                    with self._state.collaboration(enabled=True) as collab:
+                        self._collaborate(collab, event)
+                    self._flush()
+                    return
+                if self._config.collab_enabled or _COLLAB_COMMAND.match(event.text):
+                    return
+            if event.in_thread and self._poller is not None:
+                with self._state.collaboration(enabled=True, fixture_only=True) as collab:
+                    fixture_thread = collab.fixture_thread(event.root_ts)
+                    terminated = fixture_thread and collab.terminate(event)
+                if fixture_thread:
+                    if terminated:
+                        self._flush()
+                    return
             if event.actor == "owner" and self._owner(event):
                 self._flush()
                 return
@@ -112,11 +124,22 @@ class Bridge:
             logger.warning("collaboration reply rejected: %s", outcome.reason)
         elif outcome.kind == "run":
             self._wake()
+        elif outcome.kind == "terminate":
+            logger.info("collaboration session %s closed following %s reply", outcome.session, event.source)
 
     def _owner(self, event: Incoming) -> bool:
-        if not _COLLAB_COMMAND.match(event.text):
+        command = _COLLAB_COMMAND.match(event.text)
+        if command is None:
             return False
-        if not self._config.collab_enabled or self._collaboration_executor is None:
+        if command[1].lower() == "test":
+            if event.text == TEST_COMMAND and self._poller is not None:
+                with self._state.collaboration(enabled=True, fixture_only=True) as collab:
+                    request = collab.start(event)
+                if request is not None:
+                    logger.info("collaboration transport test session %s started for %s", request.session, event.root_ts)
+                    self._wake()
+            return True
+        if not self._diagnostics_enabled:
             self._post(event.root_ts, _COLLAB_UNAVAILABLE)
             return True
         with self._state.collaboration(enabled=True) as collab:
@@ -161,13 +184,12 @@ class Bridge:
                 logger.warning("bridge cycle failed", exc_info=True)
 
     def _cycle(self) -> None:
-        if not self._config.collab_enabled or self._collaboration_executor is None:
-            return
         self._answer_pending()
         self._poll()
         with self._lock:
             self._flush()
-            self._resume_paused()
+            if self._diagnostics_enabled:
+                self._resume_paused()
 
     def _answer_pending(self) -> None:
         executor = self._collaboration_executor
@@ -218,9 +240,9 @@ class Bridge:
                 self._flush()
 
     def _poll(self) -> None:
-        if self._poller is None or self._collaboration_executor is None:
+        if self._poller is None:
             return
-        with self._state.collaboration(enabled=True) as collab:
+        with self._state.collaboration(enabled=True, fixture_only=not self._diagnostics_enabled) as collab:
             collab.expire()
             target = collab.monitor_target()
             if not target.roots:
@@ -255,9 +277,10 @@ class Bridge:
             logger.info("auto-resumed thread %s", root)
 
     def _flush(self) -> None:
-        if not self._config.collab_enabled or self._collaboration_executor is None:
+        if not self._diagnostics_enabled and self._poller is None:
             return
-        with self._state.collaboration(enabled=True) as collab:
+        fixture_only = not self._diagnostics_enabled
+        with self._state.collaboration(enabled=True, fixture_only=fixture_only) as collab:
             deliveries = collab.drain()
         for delivery in deliveries:
             self._state.stage_collaboration(
@@ -265,7 +288,7 @@ class Bridge:
                 fallback_thread=delivery.thread_ts,
                 consume=(delivery.key,),
             )
-        for key, channel, thread_ts, text in self._state.outbox():
+        for key, channel, thread_ts, text in self._state.outbox(fixture_only=fixture_only):
             framed = frame_delivery(key, text, self._config.chatgpt_user_id, self._config.collab_message_limit)
             self._post_reply(channel, thread_ts, framed)
             self._state.posted(key)

@@ -135,6 +135,12 @@ For a follow-up read, use the corresponding task without `collab start` as the a
 
 The tested OpenCode server accepted a direct shell request for a disposable session configured with deny-all and explicit shell and write denials. Production startup leaves the executor unwired. To run the fixture-only transport acceptance test, use `.venv/bin/python -m unittest tests.test_collab_acceptance`.
 
+### Live transport acceptance
+
+From the configured human owner’s Slack account, post `collab test` as a top-level message in `#agents`. The bridge starts a five-minute session with one exchange and mentions the configured ChatGPT automation in the thread. The request contains a synthetic Lens trace ID, a fixture span count and a question answerable from that data. The command takes no arguments and works with production diagnostic execution disabled.
+
+The bridge accepts the correlated answer only through Slack thread history. It stores the response and closes the session in one transaction, then posts a terminal envelope containing `reason: transport test passed` and the original correlation ID. The journal records the session number and root thread at startup of the test, the request delivery, receipt through polling and terminal delivery. The existing Slack app needs channel history access for `conversations.replies`.
+
 ## Development
 
 ```sh

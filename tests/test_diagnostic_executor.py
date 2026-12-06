@@ -110,4 +110,4 @@ class OpenCodeSessionProvisionTests(unittest.TestCase):
             bridge = build_bridge(app, replace(CFG, state_path=Path(directory) / "bridge.sqlite3"))
         self.assertTrue(CFG.collab_enabled)
         self.assertIsNone(bridge._collaboration_executor)
-        self.assertIsNone(bridge._poller)
+        self.assertIsNotNone(bridge._poller)

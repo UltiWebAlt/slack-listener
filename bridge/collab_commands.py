@@ -30,6 +30,14 @@ _RESPONSE = re.compile(
     r"session: ([1-9][0-9]{0,18})\ncorrelation: ([0-9a-f]{16})\nbody:\n([\s\S]*)\Z"
 )
 _START = re.compile(r"^\s*collab\s+start\b", re.IGNORECASE)
+TEST_COMMAND = "collab test"
+TEST_SCOPE = "lens_fixture"
+TEST_QUESTION = (
+    "Synthetic Lens fixture. Trace ID 4bf92f3577b34da6a3ce929d0e0e4736 has 7 spans. "
+    "Using only this fixture and no tools, how many spans does the synthetic Lens trace contain? "
+    "Reply in this thread using these lines:\ncollab answer\nsession: <session from this request>\n"
+    "correlation: <correlation from this request>\nbody:\n<answer mentioning Lens>"
+)
 
 
 def _strip_markup(text: str) -> str:

@@ -4,12 +4,12 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from time import time
 from typing import Literal, Self
 
-from bridge.collab_commands import parse_response, parse_start
+from bridge.collab_commands import TEST_COMMAND, TEST_QUESTION, TEST_SCOPE, Start, parse_response, parse_start
 from bridge.collab_format import CollabMessage, structured
 from bridge.events import Incoming
 from bridge.history import SlackMessage, format_slack_ts, parse_slack_ts
@@ -42,7 +42,7 @@ class Scope:
 
 DEFAULT_SCOPE = Scope()
 
-OutcomeKind = Literal["run", "queue", "reject", "ignore"]
+OutcomeKind = Literal["run", "queue", "reject", "ignore", "terminate"]
 
 
 def diagnostics(text: str) -> Diagnostics | None:
@@ -130,6 +130,7 @@ class Active:
     spent: int
     seconds: float
     execution_version: int
+    fixture: bool
 
 
 class Collaboration:
@@ -139,13 +140,14 @@ class Collaboration:
     long-lived instance on its polling thread and uses short-lived instances elsewhere.
     """
 
-    def __init__(self, path, clock=time, *, enabled: bool, scope: Scope = DEFAULT_SCOPE):
+    def __init__(self, path, clock=time, *, enabled: bool, scope: Scope = DEFAULT_SCOPE, fixture_only: bool = False):
         self._db = sqlite3.connect(path, timeout=5.0, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA synchronous = FULL")
         self._now = clock
         self._enabled = enabled
         self._scope = scope
+        self._fixture_only = fixture_only
 
     def close(self) -> None:
         self._db.close()
@@ -158,9 +160,10 @@ class Collaboration:
 
     def _active(self, root_ts: str) -> Active | None:
         row = self._db.execute(
-            "SELECT s.session, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version FROM collab_sessions s "
-            "WHERE s.root_ts = ? AND s.state = 'open' AND s.deadline > ? ORDER BY s.session DESC LIMIT 1",
-            (root_ts, self._now()),
+            "SELECT session, deadline, exchange_budget, exchange_seconds, execution_version, fixture "
+            "FROM collab_sessions WHERE root_ts = ? AND state = 'open' AND deadline > ? "
+            "AND (NOT ? OR fixture) ORDER BY session DESC LIMIT 1",
+            (root_ts, self._now(), self._fixture_only),
         ).fetchone()
         if row is None:
             return None
@@ -180,6 +183,7 @@ class Collaboration:
             self._spent(row["session"]),
             seconds,
             row["execution_version"],
+            bool(row["fixture"]),
         )
 
     def _deadline(self, active: Active) -> float:
@@ -223,6 +227,12 @@ class Collaboration:
 
     def known_scope(self, root_ts: str) -> bool:
         return self._db.execute("SELECT 1 FROM collab_scope WHERE root_ts = ?", (root_ts,)).fetchone() is not None
+
+    def fixture_thread(self, root_ts: str) -> bool:
+        return (
+            self._db.execute("SELECT 1 FROM collab_sessions WHERE root_ts = ? AND fixture", (root_ts,)).fetchone()
+            is not None
+        )
 
     def _queue(self, key: str, text: str, *, channel: str = "", thread_ts: str, payload: dict | None = None) -> None:
         record = {"text": text, "channel": channel, "thread_ts": thread_ts, "payload": payload or {}}
@@ -309,17 +319,25 @@ class Collaboration:
     def start(self, event: Incoming) -> Request | None:
         if not self._enabled or event.actor != "owner" or event.source != "event" or event.in_thread:
             return None
-        start = parse_start(event.text)
+        fixture = event.text == TEST_COMMAND
+        start = Start((), (TEST_SCOPE,), (), 1, 5) if fixture else parse_start(event.text)
+        if self._fixture_only and not fixture:
+            return None
         if start is None:
             return None
+        self._db.execute("BEGIN IMMEDIATE")
+        with self._db:
+            return self._start_locked(event, start, fixture=fixture)
+
+    def _start_locked(self, event: Incoming, start: Start, *, fixture: bool) -> Request | None:
         if not self._dedup("start", event.key) or self._active(event.root_ts) is not None:
             return None
         blocked = self._db.execute(
             "SELECT 1 FROM collab_terminal t JOIN collab_sessions s ON s.session = t.session "
-            "WHERE t.outcome = 'budget exhausted' AND s.deadline > ?",
+            "WHERE t.outcome = 'budget exhausted' AND s.deadline > ? AND NOT s.fixture",
             (self._now(),),
         ).fetchone()
-        if blocked is not None:
+        if blocked is not None and not fixture:
             return None
         seconds = min(start.minutes * 60, EXCHANGE_SECONDS)
         budget = _cap(start.exchanges, EXCHANGE_BUDGET)
@@ -328,15 +346,21 @@ class Collaboration:
             "ON CONFLICT (root_ts) DO UPDATE SET diagnostics = excluded.diagnostics, excluded = excluded.excluded",
             (event.root_ts, json.dumps(list(start.scope)), json.dumps(list(start.excluded))),
         )
+        started = self._now()
         session = self._db.execute(
-            "INSERT INTO collab_sessions (root_ts, state, started_at, deadline, exchange_budget, exchange_seconds, init_ts, execution_version) "
-            "VALUES (?, 'open', ?, ?, ?, ?, ?, 1) RETURNING session",
-            (event.root_ts, self._now(), self._now() + seconds, budget, seconds, event.key_ts),
+            "INSERT INTO collab_sessions "
+            "(root_ts, state, started_at, deadline, exchange_budget, exchange_seconds, init_ts, execution_version, fixture) "
+            "VALUES (?, 'open', ?, ?, ?, ?, ?, 1, ?) RETURNING session",
+            (event.root_ts, started, started + seconds, budget, seconds, event.key_ts, fixture),
         ).fetchone()[0]
-        active = Active(session, event.root_ts, self._now() + seconds, budget, 0, seconds, 1)
-        request = self._new_request(active, event.key_ts, event.text)
+        active = Active(session, event.root_ts, started + seconds, budget, 0, seconds, 1, fixture)
         self._set_flag("awaiting_agent", True)
-        self._enqueue_run(session, request.correlation_id, event.text, event.key_ts)
+        if fixture:
+            request = self._new_request(active, event.key_ts, TEST_QUESTION)
+            self._envelope(request, active, TEST_QUESTION)
+        else:
+            request = self._new_request(active, event.key_ts, event.text)
+            self._enqueue_run(session, request.correlation_id, event.text, event.key_ts)
         return request
 
     def _enqueue_run(self, session: int, correlation: str, prompt: str, reply_ts: str, question: str = "") -> None:
@@ -354,11 +378,14 @@ class Collaboration:
             or not re.match(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+terminate\b", event.text, re.IGNORECASE)
         ):
             return False
-        active = self._active(event.root_ts)
-        if active is None or not self._dedup("terminate", event.key):
-            return False
-        self._close(active, "terminated by owner")
-        return True
+        self._db.execute("BEGIN IMMEDIATE")
+        with self._db:
+            active = self._active(event.root_ts)
+            if active is None or not self._dedup("terminate", event.key):
+                return False
+            outstanding = self._outstanding(active.session) if active.fixture else None
+            self._close(active, "terminated by owner", correlation=outstanding.correlation_id if outstanding else None)
+            return True
 
     def receive(self, event: Incoming) -> Outcome:
         key = _digest(event.key)
@@ -368,6 +395,9 @@ class Collaboration:
             return Outcome("reject", key, event.root_ts, reason="sessions_disabled")
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            if event.source != "poll" and self.fixture_thread(event.root_ts):
+                self._db.execute("ROLLBACK")
+                return Outcome("ignore", key)
             if not self._dedup("message", event.key_ts):
                 self._db.execute("ROLLBACK")
                 return Outcome("ignore", key)
@@ -415,12 +445,13 @@ class Collaboration:
         answer = diagnostics(response.body)
         if answer is not None and any(name in outstanding.excluded for name in answer.covering):
             return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
-        if answer is None or set(answer.covering) - set(outstanding.covered):
+        covered = ("lens",) if active.fixture else outstanding.covered
+        if answer is None or set(answer.covering) - set(covered):
             return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
         cursor = self._db.execute(
-            "INSERT INTO collab_exchanges (session, correlation_id, ask_ts, expiry) VALUES (?, ?, ?, ?) "
+            "INSERT INTO collab_exchanges (session, correlation_id, ask_ts, expiry, answer) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT DO NOTHING",
-            (active.session, outstanding.correlation_id, outstanding.ask_ts, outstanding.deadline),
+            (active.session, outstanding.correlation_id, outstanding.ask_ts, outstanding.deadline, response.body),
         )
         if cursor.rowcount != 1:
             return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
@@ -430,9 +461,12 @@ class Collaboration:
             (event.key_ts, active.session, outstanding.correlation_id),
         )
         if updated.rowcount != 1:
-            return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
-        self._enqueue_run(active.session, outstanding.correlation_id, response.body, event.key_ts, outstanding.question)
+            raise RuntimeError("Collaboration request changed while recording its response")
         self._set_flag("awaiting_agent", False)
+        if active.fixture:
+            self._close(replace(active, spent=active.spent + 1), "transport test passed", correlation=response.correlation)
+            return Outcome("terminate", response.correlation, event.root_ts, active.session)
+        self._enqueue_run(active.session, outstanding.correlation_id, response.body, event.key_ts, outstanding.question)
         return Outcome(
             "run",
             correlation_id=outstanding.correlation_id,
@@ -505,12 +539,17 @@ class Collaboration:
         return None if row is None else row[0]
 
     def expire(self) -> list[int]:
+        self._db.execute("BEGIN IMMEDIATE")
+        with self._db:
+            return self._expire_locked()
+
+    def _expire_locked(self) -> list[int]:
         current = self._now()
         due = self._db.execute(
-            "SELECT s.session, s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version "
+            "SELECT s.session, s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version, s.fixture "
             "FROM collab_sessions s "
-            "WHERE s.state = 'open' AND s.deadline <= ?",
-            (current,),
+            "WHERE s.state = 'open' AND s.deadline <= ? AND (NOT ? OR s.fixture)",
+            (current, self._fixture_only),
         ).fetchall()
         expired = []
         for row in due:
@@ -532,6 +571,7 @@ class Collaboration:
                 self._spent(row["session"]),
                 seconds,
                 row["execution_version"],
+                bool(row["fixture"]),
             )
             correlation = self._db.execute(
                 "SELECT correlation_id FROM collab_requests WHERE session = ? AND state = 'outstanding'", (row["session"],)
@@ -547,8 +587,9 @@ class Collaboration:
         rows = self._db.execute(
             "SELECT s.root_ts, MIN(r.ask_ts) FROM collab_sessions s "
             "LEFT JOIN collab_requests r ON r.session = s.session "
-            "WHERE s.state = 'open' AND s.execution_version = 1 AND s.deadline > ? GROUP BY s.root_ts",
-            (self._now(),),
+            "WHERE s.state = 'open' AND s.execution_version = 1 AND s.deadline > ? AND (NOT ? OR s.fixture) "
+            "GROUP BY s.root_ts",
+            (self._now(), self._fixture_only),
         ).fetchall()
         if not rows:
             return PollTarget(None, (), False)
@@ -629,7 +670,12 @@ class Collaboration:
         return self.peek()
 
     def peek(self) -> list[Delivery]:
-        items = self._db.execute("SELECT event_key, payload FROM collab_monitor ORDER BY rowid").fetchall()
+        items = self._db.execute(
+            "SELECT event_key, payload FROM collab_monitor m WHERE NOT ? OR EXISTS ("
+            "SELECT 1 FROM collab_sessions s WHERE s.fixture AND s.session = json_extract(m.payload, '$.payload.session')"
+            ") ORDER BY m.rowid",
+            (self._fixture_only,),
+        ).fetchall()
         deliveries = []
         for key, payload in items:
             data = json.loads(payload)
