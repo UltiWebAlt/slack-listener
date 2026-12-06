@@ -191,13 +191,22 @@ class Bridge:
             self._resume_paused()
 
     def _answer_pending(self) -> None:
-        for session, pending in self._state.pending_sessions():
-            reply = self._client.run(
-                f"{pending['prompt']}\n\n{_READ_ONLY}",
-                f"collab{self._config.channel_id}{pending['correlation']}",
-                self._metadata(None),
-            )
+        for session, _pending in self._state.pending_sessions():
+            pending = self._state.claim_pending(session)
+            if pending is None:
+                continue
+            try:
+                reply = self._client.run(
+                    f"{pending['prompt']}\n\n{_READ_ONLY}",
+                    f"collab{self._config.channel_id}{pending['correlation']}",
+                    self._metadata(None),
+                )
+            except Exception:
+                self._state.fail_pending(session, "run failed")
+                logger.warning("collaboration run failed for session %s", session, exc_info=True)
+                continue
             if reply is None:
+                self._state.fail_pending(session, "empty reply")
                 logger.warning("collaboration run produced no reply for session %s", session)
                 continue
             self._state.answer_pending(session, reply)

@@ -4,3 +4,5 @@ Pre-flight: checkpoint str-type shared across Tasks 1-3 and lifecycle across 4-7
 Task 1: complete (tests: python -m unittest discover -s tests -> 191 OK, ruff clean)
 - Task 2 complete (init_ts persisted + checkpoint seeding, string checkpoint, no-regress). All 197 tests OK, ruff clean.
 - Task 3 (service `_poll` exact string checkpoint) in progress.
+- Task 3 complete (string checkpoint into poller, exception containment unchanged, pending answered in poll cycle, resilience tests moved to str). 204 tests OK, ruff clean. Commit 4466f6a.
+- Task 4 (durable pending lifecycle) in progress.

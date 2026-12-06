@@ -60,6 +60,7 @@ class PendingDeliveryTests(unittest.TestCase):
                 )
             ],
         )
+        self.assertIsNotNone(self.state.claim_pending(1))
         answered = self.state.answer_pending(1, "<@UBRIDGE> lens is healthy")
         self.assertEqual(answered, (1, "question text"))
         self.assertEqual(self.state.pending_sessions(), [])

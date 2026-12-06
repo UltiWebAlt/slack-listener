@@ -150,7 +150,8 @@ class State:
                     correlation TEXT NOT NULL,
                     prompt TEXT NOT NULL,
                     reply_ts TEXT NOT NULL,
-                    question TEXT NOT NULL DEFAULT ''
+                    question TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'queued'
                 )
             """)
             db.execute("""
@@ -168,14 +169,22 @@ class State:
         ("collab_sessions", "exchange_budget", "INTEGER"),
         ("collab_sessions", "exchange_seconds", "INTEGER"),
         ("collab_sessions", "init_ts", "TEXT"),
+        ("collab_pending", "state", "TEXT NOT NULL DEFAULT 'queued'"),
         ("collab_scope", "excluded", "TEXT NOT NULL DEFAULT '[]'"),
     )
 
     def _add_columns(self, db: sqlite3.Connection) -> None:
+        added = set()
         for table, column, definition in self._MIGRATIONS:
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                added.add((table, column))
+        if ("collab_pending", "state") in added:
+            db.execute(
+                "UPDATE collab_pending SET state = 'failed', "
+                "question = CASE WHEN question = '' THEN 'migrated after restart' ELSE question END"
+            )
         db.execute(
             "UPDATE collab_sessions SET init_ts = ("
             "SELECT MIN(r.ask_ts) FROM collab_requests r WHERE r.session = collab_sessions.session"
@@ -348,16 +357,18 @@ class State:
     def mark_pending(self, session: int, correlation: str, prompt: str, reply_ts: str, question: str = "") -> None:
         with self._transaction() as db:
             db.execute(
-                "INSERT INTO collab_pending (session, correlation, prompt, reply_ts, question) VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO collab_pending (session, correlation, prompt, reply_ts, question, state) "
+                "VALUES (?, ?, ?, ?, ?, 'queued') "
                 "ON CONFLICT (session) DO UPDATE SET correlation = excluded.correlation, prompt = excluded.prompt, "
-                "reply_ts = excluded.reply_ts, question = excluded.question",
+                "reply_ts = excluded.reply_ts, question = excluded.question, state = 'queued'",
                 (session, correlation, prompt, reply_ts, question),
             )
 
     def pending_sessions(self) -> list[tuple[int, dict]]:
         with self._transaction() as db:
             rows = db.execute(
-                "SELECT session, correlation, prompt, reply_ts, question FROM collab_pending ORDER BY session"
+                "SELECT session, correlation, prompt, reply_ts, question FROM collab_pending "
+                "WHERE state = 'queued' ORDER BY session"
             ).fetchall()
         return [
             (
@@ -367,10 +378,26 @@ class State:
             for row in rows
         ]
 
+    def claim_pending(self, session: int) -> dict | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "UPDATE collab_pending SET state = 'running' WHERE session = ? AND state = 'queued' "
+                "RETURNING correlation, prompt, reply_ts, question",
+                (session,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"correlation": row[0], "prompt": row[1], "reply_ts": row[2], "question": row[3]}
+
+    def fail_pending(self, session: int, error: str) -> None:
+        with self._transaction() as db:
+            db.execute("UPDATE collab_pending SET state = 'failed', question = ? WHERE session = ?", (error, session))
+
     def answer_pending(self, session: int, reply: str) -> tuple[int, str] | None:
         with self._transaction() as db:
             row = db.execute(
-                "SELECT correlation, reply_ts, question FROM collab_pending WHERE session = ?", (session,)
+                "SELECT correlation, reply_ts, question FROM collab_pending WHERE session = ? AND state = 'running'",
+                (session,),
             ).fetchone()
             if row is None:
                 return None
