@@ -69,6 +69,7 @@ class Bridge:
         self._worker: Thread | None = None
         self._work = False
         self._state.bind(config.workspace_id, config.channel_id, config.session_id)
+        self._run_lock = Lock()
 
     def ping(self) -> None:
         self._client.ping()
@@ -195,7 +196,7 @@ class Bridge:
             if pending is None:
                 continue
             try:
-                reply = self._client.run(
+                reply = self._execute(
                     f"{pending['prompt']}\n\n{_READ_ONLY}",
                     f"collab{self._config.channel_id}{pending['correlation']}",
                     self._metadata(None),
@@ -210,7 +211,6 @@ class Bridge:
                 continue
             self._state.answer_pending(session, reply)
             self._flush()
-
     def _poll(self) -> None:
         if self._poller is None:
             return
@@ -225,7 +225,6 @@ class Bridge:
             for message in collab.filter(messages):
                 self._polled(collab, message)
             collab.record_checkpoint(advanced)
-            self._answer_pending()
             deliveries = collab.drain()
         for delivery in deliveries:
             self._state.stage_collaboration(
@@ -291,13 +290,17 @@ class Bridge:
         if decision.operation_id is None:
             return
         thread_ts = decision.root_ts or fallback_root
-        reply = self._client.run(text, decision.operation_id, self._metadata(decision.root_ts))
+        reply = self._execute(text, decision.operation_id, self._metadata(decision.root_ts))
         if reply is None:
             logger.warning("OpenCode run produced no reply for thread %s", thread_ts)
             return
         if thread_ts is None:
             return
         self._post(thread_ts, self._render(reply, decision.allow_chatgpt_mention))
+
+    def _execute(self, text: str, operation_id: str, metadata: dict) -> str | None:
+        with self._run_lock:
+            return self._client.run(text, operation_id, metadata)
 
     def _post(self, thread_ts: str, text: str) -> None:
         self._post_reply(self._config.channel_id, thread_ts, text)

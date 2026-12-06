@@ -146,13 +146,14 @@ class PollCheckpointTests(unittest.TestCase):
         self.start()
         poller = FakePoller([reply("1796589480.000001")])
         bridge = self.bridge(poller)
-        bridge._poll()
+        bridge._cycle()
+        bridge._cycle()
         in_thread = [text for text in self.outbox_texts() if "found it" in text]
         self.assertEqual(len(in_thread), 1)
         self.assertEqual(self.state.pending_sessions(), [])
         self.assertNotEqual(self.client.runs[-1][1], "collabC1" + self.request.correlation_id)
         self.assertTrue(any("found it" in text for text in self.outbox_texts()))
-        self.assertEqual(len(self.client.runs), 1)
+        self.assertEqual(len(self.client.runs), 2)
         self.assertFalse(any("out_of_scope" in text for text in self.outbox_texts()))
         self.assertEqual(self.checkpoint(), "1796589480.000001")
 
@@ -161,9 +162,9 @@ class PollCheckpointTests(unittest.TestCase):
         page = [reply("1796589480.000001")]
         poller = FakePoller(page)
         bridge = self.bridge(poller)
-        bridge._poll()
+        bridge._cycle()
         poller.page = page
         poller.advanced = "1796589480.000001"
-        bridge._poll()
+        bridge._cycle()
         in_thread = [text for text in self.outbox_texts() if "found it" in text]
         self.assertEqual(len(in_thread), 1)
