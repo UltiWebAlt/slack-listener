@@ -91,7 +91,7 @@ class RecoveringPoller:
         self.asked_for.append((channel, roots, checkpoint))
         if self.failures:
             raise self.failures.pop(0)
-        return self.messages, 1796577802.730489
+        return self.messages, "1796577802.730489"
 
 
 class PollingResilienceTests(unittest.TestCase):
@@ -109,7 +109,7 @@ class PollingResilienceTests(unittest.TestCase):
 
     def test_recoverable_poll_exception_does_not_kill_worker(self):
         poller = RecoveringPoller([SlackApiError("history", transient=True)], [])
-        state = PollFedState(checkpoint=100.0)
+        state = PollFedState(checkpoint="100.000001")
         bridge = self.build(poller, state=state)
         with self.assertLogs("bridge.service", level="WARNING") as logs:
             bridge.start()
@@ -130,7 +130,7 @@ class PollingResilienceTests(unittest.TestCase):
 
         message = SlackMessage("CTEST", POLLED_TS, None, "collab reply", "ACHATGPT", "UCHATGPT", None, None)
         poller = RecoveringPoller([SlackApiError("history", transient=True)], [message])
-        state = PollFedState(checkpoint=100.0)
+        state = PollFedState(checkpoint="100.000001")
         bridge = self.build(poller, state=state)
 
         with self.assertRaises(SlackApiError):
@@ -143,13 +143,13 @@ class PollingResilienceTests(unittest.TestCase):
 
         self.assertEqual(poller.calls, 2)
         self.assertEqual([m.ts for m in state.collab.filtered], [POLLED_TS])
-        self.assertEqual(state.collab.recorded, 1796577802.730489)
+        self.assertEqual(state.collab.recorded, "1796577802.730489")
         self.assertEqual(poller.asked_for[1][0], CFG.channel_id)
-        self.assertEqual(poller.asked_for[1][2], 100.0)
+        self.assertEqual(poller.asked_for[1][2], "100.000001")
 
     def test_non_recoverable_failure_is_contained_and_worker_survives(self):
         poller = RecoveringPoller([SlackApiError("invalid_auth", transient=False)], [])
-        state = PollFedState(checkpoint=100.0)
+        state = PollFedState(checkpoint="100.000001")
         bridge = self.build(poller, state=state)
         with self.assertLogs("bridge.service", level="WARNING"):
             bridge.start()

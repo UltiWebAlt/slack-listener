@@ -344,7 +344,7 @@ class MonitorTests(Harness):
     def test_filter_honours_the_persisted_checkpoint(self):
         self.start()
         self.collab().record_checkpoint(50.000150)
-        self.assertEqual(self.collab().checkpoint(), 50.000150)
+        self.assertEqual(self.collab().checkpoint(), "50.000150")
 
     def test_drain_returns_ordered_deliveries(self):
         self.start()

@@ -12,7 +12,7 @@ from typing import Literal, Self
 from bridge.collab_commands import parse_response, parse_start
 from bridge.collab_format import CollabMessage, render
 from bridge.events import Incoming
-from bridge.history import SlackMessage
+from bridge.history import SlackMessage, format_slack_ts, parse_slack_ts
 
 logger = logging.getLogger(__name__)
 
@@ -323,9 +323,9 @@ class Collaboration:
             (event.root_ts, json.dumps(list(start.scope)), json.dumps(list(start.excluded))),
         )
         session = self._db.execute(
-            "INSERT INTO collab_sessions (root_ts, state, started_at, deadline, exchange_budget, exchange_seconds) "
-            "VALUES (?, 'open', ?, ?, ?, ?) RETURNING session",
-            (event.root_ts, self._now(), self._now() + seconds, budget, seconds),
+            "INSERT INTO collab_sessions (root_ts, state, started_at, deadline, exchange_budget, exchange_seconds, init_ts) "
+            "VALUES (?, 'open', ?, ?, ?, ?, ?) RETURNING session",
+            (event.root_ts, self._now(), self._now() + seconds, budget, seconds, event.key_ts),
         ).fetchone()[0]
         active = Active(session, event.root_ts, self._now() + seconds, budget, 0, seconds)
         request = self._new_request(active, event.key_ts, event.text)
@@ -483,15 +483,25 @@ class Collaboration:
         paused = self._flag("awaiting_agent")
         return PollTarget(_ts(ask_ts), (root_ts,), paused)
 
-    def checkpoint(self) -> float | None:
+    def checkpoint(self) -> str | None:
         row = self._db.execute("SELECT value FROM collab_meta WHERE key = 'checkpoint'").fetchone()
-        return None if row is None else float(row[0])
+        if row is not None:
+            return row[0]
+        fallback = self._db.execute(
+            "SELECT init_ts FROM collab_sessions WHERE init_ts IS NOT NULL ORDER BY session DESC LIMIT 1"
+        ).fetchone()
+        return None if fallback is None else fallback[0]
 
-    def record_checkpoint(self, value: float) -> None:
+    def record_checkpoint(self, value: str) -> None:
+        current = self._db.execute("SELECT value FROM collab_meta WHERE key = 'checkpoint'").fetchone()
+        if current is not None and parse_slack_ts(value) <= parse_slack_ts(current[0]):
+            return
+        if not isinstance(value, str):
+            value = format_slack_ts(round(float(value) * 1_000_000))
         self._db.execute(
             "INSERT INTO collab_meta (key, value) VALUES ('checkpoint', ?) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (repr(float(value)),),
+            (value,),
         )
 
     def filter(self, messages) -> tuple:

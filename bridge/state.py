@@ -167,6 +167,7 @@ class State:
         ("collab_exchanges", "expiry", "REAL NOT NULL DEFAULT 1e18"),
         ("collab_sessions", "exchange_budget", "INTEGER"),
         ("collab_sessions", "exchange_seconds", "INTEGER"),
+        ("collab_sessions", "init_ts", "TEXT"),
         ("collab_scope", "excluded", "TEXT NOT NULL DEFAULT '[]'"),
     )
 
@@ -175,6 +176,11 @@ class State:
             columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        db.execute(
+            "UPDATE collab_sessions SET init_ts = ("
+            "SELECT MIN(r.ask_ts) FROM collab_requests r WHERE r.session = collab_sessions.session"
+            ") WHERE init_ts IS NULL"
+        )
 
     @contextmanager
     def _transaction(self, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:

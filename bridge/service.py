@@ -212,12 +212,11 @@ class Bridge:
             if not target.roots:
                 return
             checkpoint = collab.checkpoint()
-            messages, _advanced = self._poller.poll(
-                self._config.channel_id, roots=target.roots, checkpoint=checkpoint or 0.0
-            )
+            messages, advanced = self._poller.poll(self._config.channel_id, roots=target.roots, checkpoint=checkpoint)
             for message in collab.filter(messages):
                 self._polled(collab, message)
-            collab.record_checkpoint(_advanced)
+            collab.record_checkpoint(advanced)
+            self._answer_pending()
             deliveries = collab.drain()
         for delivery in deliveries:
             self._state.stage_deliveries(

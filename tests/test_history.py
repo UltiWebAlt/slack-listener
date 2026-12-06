@@ -22,9 +22,7 @@ class FakeHistory:
                 raise failure
         index = int(cursor or 0)
         next_cursor = str(index + 1) if index + 1 < len(pages) else None
-        selected = tuple(
-            item for item in pages[index] if oldest is None or parse_slack_ts(item.ts) > parse_slack_ts(oldest)
-        )
+        selected = tuple(item for item in pages[index] if oldest is None or parse_slack_ts(item.ts) > parse_slack_ts(oldest))
         return HistoryPage(selected, next_cursor is not None, next_cursor)
 
     def history(self, channel, *, oldest, cursor):
