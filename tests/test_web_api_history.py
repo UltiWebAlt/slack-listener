@@ -141,9 +141,9 @@ class PollerOverWebApiTests(unittest.TestCase):
         )
         sleep_calls = []
         poller = HistoryPoller(WebApiHistory(client), sleep=sleep_calls.append)
-        found, checkpoint = poller.poll("C1", roots=(), checkpoint=99.0)
+        found, checkpoint = poller.poll("C1", roots=(), checkpoint="99.000000")
         self.assertEqual([m.ts for m in found], ["100.1", "100.2", "100.3"])
-        self.assertEqual(checkpoint, 100.3)
+        self.assertEqual(checkpoint, "100.300000")
         self.assertEqual(sleep_calls, [])
         history_calls = [c for c in client.calls if c["api_method"] == "conversations.history"]
         self.assertEqual([c["http_verb"] for c in history_calls], ["GET", "GET", "GET"])
@@ -159,7 +159,7 @@ class PollerOverWebApiTests(unittest.TestCase):
             ]
         )
         poller = HistoryPoller(WebApiHistory(client), sleep=lambda _: None)
-        found, _ = poller.poll("C1", roots=("90.5",), checkpoint=90.0)
+        found, _ = poller.poll("C1", roots=("90.5",), checkpoint="90.000000")
         self.assertEqual([m.ts for m in found], ["90.5", "91.0"])
         reply_calls = [c for c in client.calls if c["api_method"] == "conversations.replies"]
         self.assertEqual(len(reply_calls), 2)

@@ -100,6 +100,22 @@ def _ts(value: str) -> float:
         return 0.0
 
 
+CHECKPOINT_FLOOR = "0.000001"
+
+
+def parse_slack_ts(value: str) -> int:
+    if not isinstance(value, str) or "." not in value:
+        raise ValueError(f"not a Slack timestamp: {value!r}")
+    seconds, _, fraction = value.partition(".")
+    if not seconds.isdigit() or not fraction.isdigit():
+        raise ValueError(f"not a Slack timestamp: {value!r}")
+    return int(seconds) * 1_000_000 + int(fraction[:6].ljust(6, "0"))
+
+
+def format_slack_ts(micros: int) -> str:
+    return f"{micros // 1_000_000}.{micros % 1_000_000:06d}"
+
+
 class HistoryPoller:
     def __init__(
         self,
@@ -130,8 +146,8 @@ class HistoryPoller:
                 self._sleep(wait)
                 delay = min(delay * 2, self._backoff_cap)
 
-    def poll(self, channel: str, *, roots: tuple[str, ...], checkpoint: float) -> tuple[tuple[SlackMessage, ...], float]:
-        oldest = f"{checkpoint:.6f}"
+    def poll(self, channel: str, *, roots: tuple[str, ...], checkpoint: str | None) -> tuple[tuple[SlackMessage, ...], str]:
+        oldest = checkpoint if checkpoint else CHECKPOINT_FLOOR
         found: list[SlackMessage] = []
         for root in roots:
             found.extend(self._thread(channel, root, oldest))
@@ -140,11 +156,12 @@ class HistoryPoller:
             if message.thread_ts is None:
                 found.extend(self._thread(channel, message.ts, oldest))
         seen: dict[str, SlackMessage] = {}
+        current = parse_slack_ts(oldest)
         for message in found:
-            if _ts(message.ts) > checkpoint:
+            if parse_slack_ts(message.ts) > current:
                 seen[message.ts] = message
-        advanced = max((_ts(message.ts) for message in seen.values()), default=checkpoint)
-        return tuple(seen[key] for key in sorted(seen, key=_ts)), max(checkpoint, advanced)
+        advanced = max((parse_slack_ts(message.ts) for message in seen.values()), default=current)
+        return tuple(seen[key] for key in sorted(seen, key=parse_slack_ts)), format_slack_ts(max(current, advanced))
 
     def _channel(self, channel: str, oldest: str) -> list[SlackMessage]:
         messages: list[SlackMessage] = []
