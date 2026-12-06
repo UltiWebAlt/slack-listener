@@ -112,9 +112,10 @@ class Bridge:
             elif outcome.kind == "terminate" and outcome.session is not None:
                 logger.info("collaboration session %s terminated by agent", outcome.session)
             deliveries = collab.drain()
-        self._state.stage_deliveries(
+        self._state.stage_collaboration(
             [(delivery.key, delivery.text or "", delivery.payload) for delivery in deliveries],
             fallback_thread=event.root_ts,
+            consume=tuple(delivery.key for delivery in deliveries),
         )
         return outcome.kind
 
@@ -129,9 +130,10 @@ class Bridge:
             if collab.terminate(event):
                 logger.info("collaboration terminated by owner for %s", event.root_ts)
                 deliveries = collab.drain()
-                self._state.stage_deliveries(
+                self._state.stage_collaboration(
                     [(delivery.key, delivery.text or "", delivery.payload) for delivery in deliveries],
                     fallback_thread=event.root_ts,
+                    consume=tuple(delivery.key for delivery in deliveries),
                 )
                 return True
             request = collab.start(event)
@@ -143,7 +145,7 @@ class Bridge:
                     for delivery in deliveries
                     if delivery.payload.get("session") == request.session
                 ]
-                self._state.stage_deliveries(filtered, fallback_thread=event.root_ts)
+                self._state.stage_collaboration(filtered, fallback_thread=event.root_ts)
                 return True
         return False
 
@@ -228,8 +230,10 @@ class Bridge:
             self._answer_pending()
             deliveries = collab.drain()
         for delivery in deliveries:
-            self._state.stage_deliveries(
-                [(delivery.key, delivery.text or "", delivery.payload)], fallback_thread=delivery.thread_ts
+            self._state.stage_collaboration(
+                [(delivery.key, delivery.text or "", delivery.payload)],
+                fallback_thread=delivery.thread_ts,
+                consume=(delivery.key,),
             )
 
     def _polled(self, collab, message: SlackMessage) -> None:

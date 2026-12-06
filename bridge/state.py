@@ -406,22 +406,30 @@ class State:
             collab.record_reply(session, row[1], reply, correlation=row[0])
         return session, row[2]
 
-    def stage_deliveries(self, deliveries: list[tuple[str, str, dict]], *, fallback_thread: str) -> None:
+    def stage_deliveries(
+        self, deliveries: list[tuple[str, str, dict]], *, fallback_thread: str, consume: tuple[str, ...] = ()
+    ) -> None:
+        self.stage_collaboration(deliveries, fallback_thread=fallback_thread, consume=consume)
+
+    def stage_collaboration(
+        self, deliveries: list[tuple[str, str, dict]], *, fallback_thread: str, consume: tuple[str, ...] = ()
+    ) -> None:
         with self._transaction() as db:
             for key, text, payload in deliveries:
                 thread_ts = payload.get("thread_ts") or fallback_thread
                 cursor = db.execute(
                     "INSERT INTO collab_dedup (kind, value) VALUES ('delivery', ?) ON CONFLICT DO NOTHING", (key,)
                 )
-                if cursor.rowcount != 1 or not thread_ts:
-                    continue
-                db.execute(
-                    "INSERT INTO collab_delivery (key, channel, thread_ts, text) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT (key) DO UPDATE SET text = excluded.text",
-                    (key, self._channel, thread_ts, text),
-                )
+                if cursor.rowcount == 1 and thread_ts:
+                    db.execute(
+                        "INSERT INTO collab_delivery (key, channel, thread_ts, text) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT (key) DO UPDATE SET text = excluded.text",
+                        (key, self._channel, thread_ts, text),
+                    )
                 if payload.get("session") is not None and key.startswith("terminal:"):
                     db.execute("DELETE FROM collab_pending WHERE session = ?", (payload["session"],))
+            for key in consume:
+                db.execute("DELETE FROM collab_monitor WHERE event_key = ?", (key,))
 
     def outbox(self) -> list[tuple[str, str, str, str]]:
         with self._transaction() as db:

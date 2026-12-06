@@ -521,8 +521,10 @@ class Collaboration:
         return tuple(kept)
 
     def drain(self) -> list[Delivery]:
+        return self.peek()
+
+    def peek(self) -> list[Delivery]:
         items = self._db.execute("SELECT event_key, payload FROM collab_monitor ORDER BY rowid").fetchall()
-        self._db.execute("DELETE FROM collab_monitor")
         deliveries = []
         for key, payload in items:
             data = json.loads(payload)

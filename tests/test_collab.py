@@ -352,7 +352,13 @@ class MonitorTests(Harness):
             (SlackMessage("C1", "50.000100", "50.000001", "<@UBRIDGE> lens more", "ACHATGPT", "UOWNER", None, None),)
         )
         self.arrive(chatgpt(ts="50.000100", text="<@UBRIDGE> rm -rf /"))
-        keys = [d.key for d in self.collab().drain()]
+        deliveries = self.collab().drain()
+        keys = [d.key for d in deliveries]
         self.assertEqual(keys[-1], "terminal:1")
+        self.state.stage_collaboration(
+            [(d.key, d.text or "", d.payload) for d in deliveries],
+            fallback_thread="50.000001",
+            consume=tuple(d.key for d in deliveries),
+        )
         self.assertEqual(self.collab().drain(), [])
         self.assertEqual(self.collab().drain(), [])

@@ -6,3 +6,5 @@ Task 1: complete (tests: python -m unittest discover -s tests -> 191 OK, ruff cl
 - Task 3 (service `_poll` exact string checkpoint) in progress.
 - Task 3 complete (string checkpoint into poller, exception containment unchanged, pending answered in poll cycle, resilience tests moved to str). 204 tests OK, ruff clean. Commit 4466f6a.
 - Task 4 (durable pending lifecycle) in progress.
+- Task 4 complete (collab_pending.state lifecycle, claim/fail, migration retires old rows as failed). 212 tests OK, ruff clean. Commit 4d1331b.
+- Task 5 (drain stage-then-ack) in progress.
