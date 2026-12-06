@@ -1,5 +1,7 @@
+import faulthandler
 import logging
 import os
+import signal
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,7 @@ def _socket_mode_handler():
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     config = load_config(Path(os.environ.get("BRIDGE_CONFIG", "bridge.toml")))
     app, bridge = build_app(config)
     bridge.ping()

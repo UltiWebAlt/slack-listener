@@ -183,13 +183,10 @@ class Bridge:
     def _cycle(self) -> None:
         if not self._config.collab_enabled:
             return
-        with self._lock:
-            self._answer_pending()
+        self._answer_pending()
         with self._lock:
             self._flush()
-        with self._lock:
             self._poll()
-        with self._lock:
             self._resume_paused()
 
     def _answer_pending(self) -> None:
@@ -223,7 +220,8 @@ class Bridge:
             if not target.roots:
                 return
             checkpoint = collab.checkpoint()
-            messages, advanced = self._poller.poll(self._config.channel_id, roots=target.roots, checkpoint=checkpoint)
+            oldest = collab.acquisition_floor(checkpoint)
+            messages, advanced = self._poller.poll(self._config.channel_id, roots=target.roots, checkpoint=oldest)
             for message in collab.filter(messages):
                 self._polled(collab, message)
             collab.record_checkpoint(advanced)

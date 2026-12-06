@@ -20,6 +20,9 @@ class PollFedCollaboration:
         self.recorded = None
         self.filtered = []
 
+    def acquisition_floor(self, checkpoint: str | None) -> str | None:
+        return checkpoint
+
     def __enter__(self):
         return self
 

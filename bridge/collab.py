@@ -504,21 +504,41 @@ class Collaboration:
             (value,),
         )
 
+    def acquisition_floor(self, checkpoint: str | None) -> str | None:
+        ceiling = self._consumed_ceiling()
+        if ceiling is None or checkpoint is None:
+            return checkpoint
+        return min(checkpoint, ceiling, key=parse_slack_ts)
+
+    def _consumed_ceiling(self) -> str | None:
+        row = self._db.execute("SELECT MIN(ask_ts) FROM collab_requests WHERE state = 'outstanding'").fetchone()
+        return None if row is None or row[0] is None else row[0]
+
     def filter(self, messages) -> tuple:
         target = self.monitor_target()
         if not target.roots:
             return ()
         floor = target.checkpoint
+        floor_ts = _ts(floor)
+        outstanding = self._outstanding_at(floor)
         kept = []
         for message in messages:
             if message.thread_ts not in target.roots or message.text == "continue":
                 continue
-            if _ts(message.ts) <= floor:
+            message_ts = _ts(message.ts)
+            if message_ts < floor_ts or (message_ts == floor_ts and not outstanding):
                 continue
             if not self._dedup("message", f"{message.channel}:{message.ts}"):
                 continue
             kept.append(message)
         return tuple(kept)
+
+    def _outstanding_at(self, ask_ts: float) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM collab_requests WHERE state = 'outstanding' AND ask_ts = ?",
+            (format_slack_ts(round(ask_ts * 1_000_000)),),
+        ).fetchone()
+        return row is not None
 
     def drain(self) -> list[Delivery]:
         return self.peek()
