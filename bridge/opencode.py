@@ -1,11 +1,13 @@
 import json
 import logging
+import re
 import socket
 from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 from io import BufferedReader, RawIOBase
+from pathlib import Path
 from queue import Empty, Queue
 from threading import BoundedSemaphore, Thread
 from time import monotonic
@@ -15,6 +17,7 @@ from uuid import uuid4
 
 _TIMEOUT = 30.0
 _RUN_TIMEOUT = 300.0
+_SESSION_RESPONSE_LIMIT = 65536
 _DNS_SLOTS = BoundedSemaphore(4)
 _DELIVERED = "session.inbox.delivered"
 _ENQUEUED = "session.inbox.enqueued"
@@ -216,6 +219,7 @@ class OpenCodeClient:
         self._port = port
         self._endpoint = (base_url, password)
         prefix = parts.path.rstrip("/")
+        self._sessions = f"{prefix}/api/session"
         session_path = f"/session/{quote(self._session, safe='')}"
         self._synthetic = f"{prefix}/api{session_path}/synthetic"
         self._events = f"{prefix}/api/event"
@@ -236,7 +240,14 @@ class OpenCodeClient:
 
     @contextmanager
     def _request(
-        self, method: str, path: str, deadline: float, body: dict | None = None, *, stream: bool = False
+        self,
+        method: str,
+        path: str,
+        deadline: float,
+        body: dict | None = None,
+        *,
+        stream: bool = False,
+        read_body: bool = False,
     ) -> Iterator[Iterator[bytes]]:
         headers = {"Accept": "text/event-stream" if stream else "application/json"}
         if self._authorization is not None:
@@ -249,9 +260,9 @@ class OpenCodeClient:
                 response = self._transport(method, path, body, headers, stream)
                 _remaining(deadline)
                 self._check_response(response.status, response.content_type, stream)
-                yield response.stream() if stream else iter(())
+                yield response.stream() if stream or read_body else iter(())
             else:
-                with self._http_request(method, path, body, headers, stream, deadline) as chunks:
+                with self._http_request(method, path, body, headers, stream, deadline, read_body=read_body) as chunks:
                     yield chunks
             _remaining(deadline)
         except (OSError, HTTPException):
@@ -266,7 +277,7 @@ class OpenCodeClient:
             raise OpenCodeError("Expected an OpenCode event stream")
 
     @contextmanager
-    def _http_request(self, method, path, body, headers, stream, deadline) -> Iterator[Iterator[bytes]]:
+    def _http_request(self, method, path, body, headers, stream, deadline, *, read_body=False) -> Iterator[Iterator[bytes]]:
         connection = self._connection(self._host, self._port, timeout=_remaining(deadline))
 
         def connect(address, _timeout, _source_address):
@@ -301,7 +312,7 @@ class OpenCodeClient:
             with connection.getresponse() as response:
                 _remaining(deadline)
                 self._check_response(response.status, response.headers.get_content_type(), stream)
-                yield _http_chunks(response) if stream else iter(())
+                yield _http_chunks(response) if stream or read_body else iter(())
         finally:
             connection.close()
 
@@ -393,6 +404,37 @@ class OpenCodeClient:
 
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
         self._submit(text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
+
+    def create_diagnostic_session(self, collaboration_id: int, directory: Path) -> str:
+        if type(collaboration_id) is not int or collaboration_id < 1 or not directory.is_absolute():
+            raise ValueError("Invalid diagnostic collaboration location or ID")
+        location = {"directory": str(directory)}
+        body = {
+            "title": f"Slack diagnostics {collaboration_id}",
+            "location": location,
+            "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+        }
+        data = bytearray()
+        deadline = monotonic() + _TIMEOUT
+        with self._request("POST", self._sessions, deadline, body, read_body=True) as chunks:
+            for chunk in chunks:
+                _remaining(deadline)
+                if len(data) + len(chunk) > _SESSION_RESPONSE_LIMIT:
+                    raise OpenCodeError("Invalid diagnostic session response")
+                data.extend(chunk)
+        try:
+            session = json.loads(data)["data"]
+            session_id = session["id"]
+            if (
+                re.fullmatch(r"ses_[A-Za-z0-9_-]{1,128}", session_id) is None
+                or session_id == self._session
+                or session.get("parentID") is not None
+                or session.get("location") != location
+            ):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise OpenCodeError("Invalid diagnostic session response") from None
+        return session_id
 
     def check_session(self, deadline: float) -> None:
         path = f"/api/session/{quote(self._session, safe='')}"

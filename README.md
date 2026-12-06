@@ -126,6 +126,15 @@ For an intentional termination, use `collab terminate` as the first line and kee
 
 The production bridge fails closed while no verified restricted executor is wired. An owner start receives a notice that restricted execution is unavailable, and the bridge creates no collaboration session or OpenCode run. With `collab_enabled = true`, ChatGPT replies stay on the collaboration path and ordinary bridge replies omit the automatic ChatGPT mention. The installed OpenCode API accepts session permission rules, but the bridge requires verified enforcement across built-in tools, plugins and subagents before wiring an executor. A restricted executor must create a standalone OpenCode session for each collaboration. The bridge persists a unique binding and serializes runs within that session.
 
+The deterministic executor accepts two task forms. Each must occupy one line.
+
+- `collab start Lens trace <32 lowercase hexadecimal characters>` reads the span count for one trace using `GET /v1/traces/{id}` on loopback port 4318. The report contains the requested ID and the validated count.
+- `collab start LiteLLM models` reads `GET /v1/models` on loopback port 4000 and reports the number of visible entries.
+
+For a follow-up read, use the corresponding task without `collab start` as the answer body. The executor checks the operation against the original scope. Credentials are supplied explicitly by trusted host code, and response bodies are size-limited and reduced to validated counts. The executor creates an empty standalone OpenCode session for the binding and performs the reads in bridge code without submitting prompts or invoking OpenCode tools. SQLite holds the exact task, exchange history, and binding.
+
+The tested OpenCode server accepted a direct shell request for a disposable session configured with deny-all and explicit shell and write denials. Production startup leaves the executor unwired. To run the fixture-only transport acceptance test, use `.venv/bin/python -m unittest tests.test_collab_acceptance`.
+
 ## Development
 
 ```sh

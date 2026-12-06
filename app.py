@@ -9,12 +9,15 @@ from typing import Any
 from bridge.config import BridgeConfig, load_config
 from bridge.control import serve_control
 from bridge.discovery import discover
+from bridge.history import HistoryPoller, WebApiHistory
 from bridge.resilient import ResilientClient
-from bridge.service import Bridge, create_app, slack_post_reply
+from bridge.service import Bridge, RestrictedCollaborationExecutor, create_app, slack_post_reply
 from bridge.state import State
 
 
-def build_bridge(app, config: BridgeConfig) -> Bridge:
+def build_bridge(
+    app, config: BridgeConfig, *, collaboration_executor: RestrictedCollaborationExecutor | None = None
+) -> Bridge:
     identity = app.client.auth_test()
     if identity["team_id"] != config.workspace_id:
         raise ValueError("Slack authentication returned a different workspace")
@@ -25,6 +28,12 @@ def build_bridge(app, config: BridgeConfig) -> Bridge:
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
         post_reply=slack_post_reply(app.client),
+        poller=(
+            HistoryPoller(WebApiHistory(app.client))
+            if config.collab_enabled and collaboration_executor is not None
+            else None
+        ),
+        collaboration_executor=collaboration_executor,
     )
 
 

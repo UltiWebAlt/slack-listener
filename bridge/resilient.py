@@ -73,5 +73,9 @@ class ResilientClient:
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
         self._attempt(lambda client: client.queue(text, operation_id, metadata))
 
+    def create_diagnostic_session(self, collaboration_id: int, directory: Path) -> str:
+        self._refresh()
+        return self._client_now().create_diagnostic_session(collaboration_id, directory)
+
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
         return self._attempt(lambda client: client.run(text, operation_id, metadata))
