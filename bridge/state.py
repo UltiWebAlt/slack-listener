@@ -155,6 +155,12 @@ class State:
                 )
             """)
             db.execute("""
+                CREATE TABLE IF NOT EXISTS collab_execution_sessions (
+                    session INTEGER PRIMARY KEY REFERENCES collab_sessions(session),
+                    opencode_session_id TEXT NOT NULL UNIQUE
+                )
+            """)
+            db.execute("""
                 CREATE TABLE IF NOT EXISTS autoresume (
                     root_ts TEXT NOT NULL PRIMARY KEY,
                     armed_at REAL NOT NULL,
@@ -169,6 +175,7 @@ class State:
         ("collab_sessions", "exchange_budget", "INTEGER"),
         ("collab_sessions", "exchange_seconds", "INTEGER"),
         ("collab_sessions", "init_ts", "TEXT"),
+        ("collab_sessions", "execution_version", "INTEGER NOT NULL DEFAULT 0"),
         ("collab_pending", "state", "TEXT NOT NULL DEFAULT 'queued'"),
         ("collab_scope", "excluded", "TEXT NOT NULL DEFAULT '[]'"),
     )
@@ -368,7 +375,10 @@ class State:
         with self._transaction() as db:
             rows = db.execute(
                 "SELECT session, correlation, prompt, reply_ts, question FROM collab_pending "
-                "WHERE state = 'queued' ORDER BY session"
+                "WHERE state = 'queued' AND session IN "
+                "(SELECT session FROM collab_sessions WHERE execution_version = 1 AND state = 'open' AND deadline > ?) "
+                "ORDER BY session",
+                (time(),),
             ).fetchall()
         return [
             (
@@ -382,29 +392,58 @@ class State:
         with self._transaction() as db:
             row = db.execute(
                 "UPDATE collab_pending SET state = 'running' WHERE session = ? AND state = 'queued' "
+                "AND session IN (SELECT session FROM collab_sessions "
+                "WHERE execution_version = 1 AND state = 'open' AND deadline > ?) "
                 "RETURNING correlation, prompt, reply_ts, question",
-                (session,),
+                (session, time()),
             ).fetchone()
         if row is None:
             return None
         return {"correlation": row[0], "prompt": row[1], "reply_ts": row[2], "question": row[3]}
+
+    def execution_session(self, session: int) -> str | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT opencode_session_id FROM collab_execution_sessions WHERE session = ?", (session,)
+            ).fetchone()
+        return None if row is None else row[0]
+
+    def bind_execution_session(self, session: int, opencode_session_id: str) -> bool:
+        with self._transaction() as db:
+            reserved = db.execute("SELECT session_id FROM scope").fetchone()
+            if not opencode_session_id or (reserved is not None and opencode_session_id == reserved[0]):
+                raise StateScopeError("collaboration requires a dedicated OpenCode session")
+            return (
+                db.execute(
+                    "INSERT INTO collab_execution_sessions (session, opencode_session_id) "
+                    "SELECT session, ? FROM collab_sessions "
+                    "WHERE session = ? AND execution_version = 1 AND state = 'open' AND deadline > ? "
+                    "ON CONFLICT DO NOTHING",
+                    (opencode_session_id, session, time()),
+                ).rowcount
+                == 1
+            )
+
+    def execution_authorization(self, session: int) -> tuple[tuple[str, ...], float] | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT r.diagnostics, MIN(s.deadline, r.deadline) FROM collab_sessions s "
+                "JOIN collab_pending p ON p.session = s.session "
+                "JOIN collab_requests r ON r.session = p.session AND r.correlation_id = p.correlation "
+                "WHERE s.session = ? AND s.execution_version = 1 AND s.state = 'open' AND p.state = 'running' "
+                "AND s.deadline > ? AND r.deadline > ?",
+                (session, time(), time()),
+            ).fetchone()
+        return None if row is None else (tuple(json.loads(row[0])), row[1])
 
     def fail_pending(self, session: int, error: str) -> None:
         with self._transaction() as db:
             db.execute("UPDATE collab_pending SET state = 'failed', question = ? WHERE session = ?", (error, session))
 
     def answer_pending(self, session: int, reply: str) -> tuple[int, str] | None:
-        with self._transaction() as db:
-            row = db.execute(
-                "SELECT correlation, reply_ts, question FROM collab_pending WHERE session = ? AND state = 'running'",
-                (session,),
-            ).fetchone()
-            if row is None:
-                return None
-            db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
         with self.collaboration(enabled=True) as collab:
-            collab.record_reply(session, row[1], reply, correlation=row[0])
-        return session, row[2]
+            result = collab.complete_pending(session, reply)
+        return None if result is None else (session, result[1])
 
     def stage_deliveries(
         self, deliveries: list[tuple[str, str, dict]], *, fallback_thread: str, consume: tuple[str, ...] = ()

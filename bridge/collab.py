@@ -26,7 +26,6 @@ _DIAGNOSTICS = (
 )
 _EXCLUDE = re.compile(r"\bexcept\b\s*(.+)$", re.IGNORECASE)
 _QUOTE_SPLIT = re.compile(r"`[^`]*`|\"[^\"]*\"|'[^']*'|<[^>]*>")
-_TERMINATE = re.compile(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+terminate\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -46,24 +45,6 @@ DEFAULT_SCOPE = Scope()
 OutcomeKind = Literal["run", "queue", "reject", "ignore"]
 
 
-def _findings_body(text: str) -> str:
-    findings = text.strip()
-    if not findings:
-        return "Investigation produced no findings."
-    return f"Findings:\n{findings}\n\nAnalysis: is this sufficient, or what additional read-only evidence do you need?"
-
-
-def _investigation_prompt(scope: tuple[str, ...], excluded: tuple[str, ...]) -> str:
-    covered = ", ".join(scope)
-    blocked = f" Exclude: {', '.join(excluded)}." if excluded else ""
-    return (
-        f"Read-only diagnostic investigation. Retrieve actual evidence for the following scope: {covered}.{blocked} "
-        "Consult the local Lens API, LiteLLM REST read endpoints, installed Switchyard/LiteLLM source, "
-        "application and container logs, and effective configuration (redact credentials). "
-        "Return concrete findings (metrics, trace IDs, timestamps, error lines), not a plan."
-    )
-
-
 def diagnostics(text: str) -> Diagnostics | None:
     plain = _QUOTE_SPLIT.sub(" ", text)
     split = _EXCLUDE.search(plain)
@@ -73,6 +54,10 @@ def diagnostics(text: str) -> Diagnostics | None:
     if not covering:
         return None
     return Diagnostics(tuple(covering), tuple(excluded))
+
+
+def _findings_body(text: str) -> str:
+    return text if text.startswith("Findings:") else f"Findings:\n{text.strip()}"
 
 
 def _cap(value: int, ceiling: int) -> int:
@@ -117,11 +102,12 @@ class Outcome:
     thread_ts: str | None = None
     session: int | None = None
     reason: str = ""
+    body: str = ""
 
 
 @dataclass(frozen=True)
 class PollTarget:
-    checkpoint: float
+    checkpoint: str | None
     roots: tuple[str, ...]
     paused: bool
 
@@ -143,6 +129,7 @@ class Active:
     budget: int
     spent: int
     seconds: float
+    execution_version: int
 
 
 class Collaboration:
@@ -171,7 +158,7 @@ class Collaboration:
 
     def _active(self, root_ts: str) -> Active | None:
         row = self._db.execute(
-            "SELECT s.session, s.deadline, s.exchange_budget, s.exchange_seconds FROM collab_sessions s "
+            "SELECT s.session, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version FROM collab_sessions s "
             "WHERE s.root_ts = ? AND s.state = 'open' AND s.deadline > ? ORDER BY s.session DESC LIMIT 1",
             (root_ts, self._now()),
         ).fetchone()
@@ -185,10 +172,18 @@ class Collaboration:
             if row["exchange_seconds"] is None
             else _cap(row["exchange_seconds"], EXCHANGE_SECONDS)
         )
-        return Active(row["session"], root_ts, row["deadline"], budget, self._spent(row["session"]), seconds)
+        return Active(
+            row["session"],
+            root_ts,
+            row["deadline"],
+            budget,
+            self._spent(row["session"]),
+            seconds,
+            row["execution_version"],
+        )
 
     def _deadline(self, active: Active) -> float:
-        return self._now() + active.seconds
+        return min(active.deadline, self._now() + active.seconds)
 
     def _spent(self, session: int) -> int:
         return self._db.execute("SELECT COUNT(*) FROM collab_exchanges WHERE session = ?", (session,)).fetchone()[0]
@@ -200,13 +195,14 @@ class Collaboration:
         return cursor.rowcount == 1
 
     def _outstanding(self, session: int) -> Request | None:
-        row = self._db.execute(
+        rows = self._db.execute(
             "SELECT correlation_id, root_ts, ask_ts, deadline, question FROM collab_requests "
             "WHERE session = ? AND state = 'outstanding'",
             (session,),
-        ).fetchone()
-        if row is None:
+        ).fetchall()
+        if len(rows) != 1:
             return None
+        row = rows[0]
         return Request(session, *row, *self._scope_for(row["root_ts"]))
 
     def _scope_for(self, root_ts: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -238,6 +234,7 @@ class Collaboration:
     def _envelope(self, request: Request, active: Active, body: str) -> None:
         message = CollabMessage(
             "request",
+            request.session,
             request.correlation_id,
             min(active.spent + 1, active.budget),
             active.budget,
@@ -264,6 +261,7 @@ class Collaboration:
         )
         message = CollabMessage(
             "terminate",
+            active.session,
             correlation or "",
             min(active.spent, active.budget),
             active.budget,
@@ -291,9 +289,17 @@ class Collaboration:
             excluded,
         )
         self._db.execute(
-            "INSERT INTO collab_requests (session, correlation_id, root_ts, ask_ts, deadline, state, question) "
-            "VALUES (?, ?, ?, ?, ?, 'outstanding', ?)",
-            (request.session, request.correlation_id, request.root_ts, request.ask_ts, request.deadline, request.question),
+            "INSERT INTO collab_requests (session, correlation_id, root_ts, ask_ts, deadline, state, question, diagnostics) "
+            "VALUES (?, ?, ?, ?, ?, 'outstanding', ?, ?)",
+            (
+                request.session,
+                request.correlation_id,
+                request.root_ts,
+                request.ask_ts,
+                request.deadline,
+                request.question,
+                json.dumps(list(request.covered)),
+            ),
         )
         return request
 
@@ -323,45 +329,30 @@ class Collaboration:
             (event.root_ts, json.dumps(list(start.scope)), json.dumps(list(start.excluded))),
         )
         session = self._db.execute(
-            "INSERT INTO collab_sessions (root_ts, state, started_at, deadline, exchange_budget, exchange_seconds, init_ts) "
-            "VALUES (?, 'open', ?, ?, ?, ?, ?) RETURNING session",
+            "INSERT INTO collab_sessions (root_ts, state, started_at, deadline, exchange_budget, exchange_seconds, init_ts, execution_version) "
+            "VALUES (?, 'open', ?, ?, ?, ?, ?, 1) RETURNING session",
             (event.root_ts, self._now(), self._now() + seconds, budget, seconds, event.key_ts),
         ).fetchone()[0]
-        active = Active(session, event.root_ts, self._now() + seconds, budget, 0, seconds)
+        active = Active(session, event.root_ts, self._now() + seconds, budget, 0, seconds, 1)
         request = self._new_request(active, event.key_ts, event.text)
         self._set_flag("awaiting_agent", True)
-        self._enqueue_investigation(
-            session,
-            request.correlation_id,
-            event.root_ts,
-            start.scope,
-            start.excluded,
-        )
+        self._enqueue_run(session, request.correlation_id, event.text, event.key_ts)
         return request
 
-    def _enqueue_investigation(
-        self,
-        session: int,
-        correlation: str,
-        root_ts: str,
-        scope: tuple[str, ...],
-        excluded: tuple[str, ...],
-    ) -> None:
+    def _enqueue_run(self, session: int, correlation: str, prompt: str, reply_ts: str, question: str = "") -> None:
         self._db.execute(
             "INSERT INTO collab_pending (session, correlation, prompt, reply_ts, question) "
             "VALUES (?, ?, ?, ?, ?) ON CONFLICT (session) DO UPDATE SET correlation = excluded.correlation, "
-            "prompt = excluded.prompt, reply_ts = excluded.reply_ts, question = excluded.question",
-            (
-                session,
-                correlation,
-                _investigation_prompt(scope, excluded),
-                root_ts,
-                "",
-            ),
+            "prompt = excluded.prompt, reply_ts = excluded.reply_ts, question = excluded.question, state = 'queued'",
+            (session, correlation, prompt, reply_ts, question),
         )
 
     def terminate(self, event: Incoming) -> bool:
-        if not self._enabled or event.actor != "owner" or not _TERMINATE.match(event.text):
+        if (
+            not self._enabled
+            or event.actor != "owner"
+            or not re.match(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+terminate\b", event.text, re.IGNORECASE)
+        ):
             return False
         active = self._active(event.root_ts)
         if active is None or not self._dedup("terminate", event.key):
@@ -373,45 +364,119 @@ class Collaboration:
         key = _digest(event.key)
         if event.actor != "chatgpt":
             return Outcome("ignore", key)
-        if not self._dedup("message", event.key_ts):
-            return Outcome("ignore", key)
         if not self._enabled:
             return Outcome("reject", key, event.root_ts, reason="sessions_disabled")
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._dedup("message", event.key_ts):
+                self._db.execute("ROLLBACK")
+                return Outcome("ignore", key)
+            outcome = self._receive_locked(event, key)
+            self._db.execute("COMMIT")
+            return outcome
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def _receive_locked(self, event: Incoming, key: str) -> Outcome:
         active = self._active(event.root_ts)
         if active is None:
             return Outcome("reject", key, event.root_ts, reason="no_session")
+        if active.execution_version != 1:
+            return Outcome("reject", key, event.root_ts, active.session, reason="sessions_disabled")
         outstanding = self._outstanding(active.session)
         if outstanding is None:
             return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
 
         response = parse_response(event.text)
-        answer = diagnostics(event.text)
-        if answer is not None and any(name in outstanding.excluded for name in answer.covering):
-            return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
-        if response is None or answer is None or set(answer.covering) - set(outstanding.covered):
-            self._close(active, "out_of_scope", correlation=outstanding.correlation_id)
-            return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
+        if (
+            response is None
+            or response.session != active.session
+            or response.correlation != outstanding.correlation_id
+            or not event.in_thread
+            or event.root_ts != outstanding.root_ts
+            or outstanding.deadline <= self._now()
+            or active.spent >= active.budget
+            or not self._newer_timestamp(event.key_ts, outstanding.ask_ts)
+        ):
+            return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
+        pending = self._db.execute("SELECT 1 FROM collab_pending WHERE session = ?", (active.session,)).fetchone()
+        if pending is not None:
+            return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
         if response.intent == "terminate":
             self._close(active, "terminated by agent", correlation=outstanding.correlation_id)
-            return Outcome("terminate", key, event.root_ts, active.session)
-        self._db.execute(
-            "INSERT INTO collab_exchanges (session, correlation_id, ask_ts) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (active.session, outstanding.correlation_id, outstanding.ask_ts),
+            return Outcome(
+                "terminate",
+                thread_ts=event.root_ts,
+                session=active.session,
+                correlation_id=outstanding.correlation_id,
+            )
+
+        answer = diagnostics(response.body)
+        if answer is not None and any(name in outstanding.excluded for name in answer.covering):
+            return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
+        if answer is None or set(answer.covering) - set(outstanding.covered):
+            return Outcome("reject", key, event.root_ts, active.session, reason="out_of_scope")
+        cursor = self._db.execute(
+            "INSERT INTO collab_exchanges (session, correlation_id, ask_ts, expiry) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT DO NOTHING",
+            (active.session, outstanding.correlation_id, outstanding.ask_ts, outstanding.deadline),
         )
-        self._db.execute(
-            "UPDATE collab_requests SET state = 'answered' WHERE session = ? AND correlation_id = ?",
-            (active.session, outstanding.correlation_id),
+        if cursor.rowcount != 1:
+            return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
+        updated = self._db.execute(
+            "UPDATE collab_requests SET state = 'answered', answer_ts = ? "
+            "WHERE session = ? AND correlation_id = ? AND state = 'outstanding'",
+            (event.key_ts, active.session, outstanding.correlation_id),
         )
+        if updated.rowcount != 1:
+            return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
+        self._enqueue_run(active.session, outstanding.correlation_id, response.body, event.key_ts, outstanding.question)
         self._set_flag("awaiting_agent", False)
-        return Outcome("run", key, event.root_ts, active.session)
+        return Outcome(
+            "run",
+            correlation_id=outstanding.correlation_id,
+            thread_ts=event.root_ts,
+            session=active.session,
+            body=response.body,
+        )
 
     def record_reply(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            request = self._record_reply_locked(session, thread_ts, text, correlation=correlation)
+            self._db.execute("COMMIT")
+            return request
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def complete_pending(self, session: int, reply: str) -> tuple[str, str] | None:
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._db.execute(
+                "SELECT correlation, reply_ts, question FROM collab_pending WHERE session = ? AND state = 'running'",
+                (session,),
+            ).fetchone()
+            if row is None:
+                self._db.execute("ROLLBACK")
+                return None
+            self._record_reply_locked(session, row["reply_ts"], reply, correlation=row["correlation"])
+            self._db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
+            self._db.execute("COMMIT")
+            return row["reply_ts"], row["question"]
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
+
+    def _record_reply_locked(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:
         self._db.execute(
             "UPDATE collab_requests SET answer_ts = ?, state = 'answered' WHERE session = ? AND correlation_id = ?",
             (thread_ts, session, correlation),
         )
         row = self._db.execute(
-            "SELECT s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds FROM collab_sessions s WHERE s.session = ?",
+            "SELECT s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version "
+            "FROM collab_sessions s WHERE s.session = ?",
             (session,),
         ).fetchone()
         if row is None:
@@ -429,7 +494,6 @@ class Collaboration:
         request = self._new_request(
             active, thread_ts, text, correlation_id=correlation_hash(session, "reply", f"{thread_ts}:{active.spent}")
         )
-        self._db.execute("UPDATE collab_sessions SET deadline = ? WHERE session = ?", (request.deadline, session))
         self._envelope(request, active, _findings_body(text))
         self._set_flag("awaiting_agent", True)
         if self._spent(session) >= active.budget:
@@ -443,7 +507,8 @@ class Collaboration:
     def expire(self) -> list[int]:
         current = self._now()
         due = self._db.execute(
-            "SELECT s.session, s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds FROM collab_sessions s "
+            "SELECT s.session, s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version "
+            "FROM collab_sessions s "
             "WHERE s.state = 'open' AND s.deadline <= ?",
             (current,),
         ).fetchall()
@@ -459,7 +524,15 @@ class Collaboration:
                 if row["exchange_seconds"] is None
                 else _cap(row["exchange_seconds"], EXCHANGE_SECONDS)
             )
-            active = Active(row["session"], row["root_ts"], row["deadline"], budget, self._spent(row["session"]), seconds)
+            active = Active(
+                row["session"],
+                row["root_ts"],
+                row["deadline"],
+                budget,
+                self._spent(row["session"]),
+                seconds,
+                row["execution_version"],
+            )
             correlation = self._db.execute(
                 "SELECT correlation_id FROM collab_requests WHERE session = ? AND state = 'outstanding'", (row["session"],)
             ).fetchone()
@@ -470,18 +543,19 @@ class Collaboration:
 
     def monitor_target(self) -> PollTarget:
         if not self._enabled:
-            return PollTarget(0.0, (), False)
-        row = self._db.execute(
-            "SELECT s.root_ts, s.session, MIN(r.ask_ts) FROM collab_sessions s "
+            return PollTarget(None, (), False)
+        rows = self._db.execute(
+            "SELECT s.root_ts, MIN(r.ask_ts) FROM collab_sessions s "
             "LEFT JOIN collab_requests r ON r.session = s.session "
-            "WHERE s.state = 'open' AND s.deadline > ? GROUP BY s.session ORDER BY s.session DESC LIMIT 1",
+            "WHERE s.state = 'open' AND s.execution_version = 1 AND s.deadline > ? GROUP BY s.root_ts",
             (self._now(),),
-        ).fetchone()
-        if row is None:
-            return PollTarget(0.0, (), False)
-        root_ts, _session, ask_ts = row
+        ).fetchall()
+        if not rows:
+            return PollTarget(None, (), False)
+        ask_timestamps = [row[1] for row in rows if row[1] is not None]
+        checkpoint = min(ask_timestamps, key=parse_slack_ts) if ask_timestamps else None
         paused = self._flag("awaiting_agent")
-        return PollTarget(_ts(ask_ts), (root_ts,), paused)
+        return PollTarget(checkpoint, tuple(row[0] for row in rows), paused)
 
     def checkpoint(self) -> str | None:
         row = self._db.execute("SELECT value FROM collab_meta WHERE key = 'checkpoint'").fetchone()
@@ -516,29 +590,40 @@ class Collaboration:
 
     def filter(self, messages) -> tuple:
         target = self.monitor_target()
-        if not target.roots:
+        if not target.roots or target.checkpoint is None:
             return ()
         floor = target.checkpoint
-        floor_ts = _ts(floor)
+        floor_ts = parse_slack_ts(floor)
         outstanding = self._outstanding_at(floor)
         kept = []
+        page_keys = set()
         for message in messages:
             if message.thread_ts not in target.roots or message.text == "continue":
                 continue
-            message_ts = _ts(message.ts)
+            try:
+                message_ts = parse_slack_ts(message.ts)
+            except ValueError:
+                continue
             if message_ts < floor_ts or (message_ts == floor_ts and not outstanding):
                 continue
-            if not self._dedup("message", f"{message.channel}:{message.ts}"):
+            event_key = f"{message.channel}:{message.ts}"
+            if event_key in page_keys:
                 continue
+            page_keys.add(event_key)
             kept.append(message)
         return tuple(kept)
 
     def _outstanding_at(self, ask_ts: float) -> bool:
-        row = self._db.execute(
-            "SELECT 1 FROM collab_requests WHERE state = 'outstanding' AND ask_ts = ?",
-            (format_slack_ts(round(ask_ts * 1_000_000)),),
-        ).fetchone()
-        return row is not None
+        target = parse_slack_ts(ask_ts) if isinstance(ask_ts, str) else round(ask_ts * 1_000_000)
+        rows = self._db.execute("SELECT ask_ts FROM collab_requests WHERE state = 'outstanding'").fetchall()
+        return any(parse_slack_ts(row[0]) == target for row in rows)
+
+    @staticmethod
+    def _newer_timestamp(current: str, previous: str) -> bool:
+        try:
+            return parse_slack_ts(current) > parse_slack_ts(previous)
+        except ValueError:
+            return False
 
     def drain(self) -> list[Delivery]:
         return self.peek()
@@ -611,8 +696,6 @@ class CollaborationMonitor:
         outcome = collab.receive(event)
         if outcome.kind == "reject":
             logger.warning("collaboration reply rejected for %s: %s", event.key, outcome.reason)
-        elif outcome.kind == "run" and outcome.session is not None:
-            self._state.mark_pending(outcome.session, message.ts, event.text)
 
     def _run(self) -> None:
         while not self._stop.wait(self._interval):

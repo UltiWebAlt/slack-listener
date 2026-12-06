@@ -110,9 +110,21 @@ In ordinary bridge mode, the configured ChatGPT app must mention the bridge bot 
 
 ## Diagnostic collaboration
 
-Set `collab_enabled = true` to enable the bounded read-only collaboration workflow. The owner starts it with a top-level message that names the diagnostic scope. ChatGPT replies in the same Slack thread within that scope.
+A human owner starts a collaboration with a top-level Slack message beginning `collab start` and naming the diagnostic scope. The bridge binds the collaboration to the authenticated Slack actor, workspace, channel, root thread and expiry. Every request carries a session number and a 16-character lowercase hexadecimal correlation ID. ChatGPT must reply in the same thread and include both identifiers from the single outstanding request.
 
-Each collaboration request is one Slack message with the configured ChatGPT mention followed by one fenced JSON envelope. The envelope contains the correlation ID, authorized scope, exchange number, budget, expiry and one copy of the diagnostic body. The complete message is limited to 1,500 characters by default. Set `collab_message_limit` to a lower value if needed. The bridge truncates oversized bodies before emitting JSON and rejects a delivery if the envelope cannot fit.
+The response must use this exact header order, with no text before the first line:
+
+```text
+collab answer
+session: <session number>
+correlation: <correlation ID>
+body:
+<findings within the authorized scope>
+```
+
+For an intentional termination, use `collab terminate` as the first line and keep the same session and correlation headers. The bridge rejects missing, malformed, mismatched, duplicate, stale or expired identifiers, responses outside the authorized scope, and responses that exceed the remaining exchange budget. Do not reuse identifiers from earlier exchanges. Each new request supplies a new correlation ID. Reply only to envelopes where `opencode_collab` is `request`. The complete request message, including the configured ChatGPT mention and one fenced JSON envelope, is limited to 1,500 characters by default. Set `collab_message_limit` to a lower value if needed. The envelope includes session, correlation, authorized scope, exchange number, budget, expiry and the diagnostic body.
+
+The production bridge fails closed while no verified restricted executor is wired. An owner start receives a notice that restricted execution is unavailable, and the bridge creates no collaboration session or OpenCode run. With `collab_enabled = true`, ChatGPT replies stay on the collaboration path and ordinary bridge replies omit the automatic ChatGPT mention. The installed OpenCode API accepts session permission rules, but the bridge requires verified enforcement across built-in tools, plugins and subagents before wiring an executor. A restricted executor must create a standalone OpenCode session for each collaboration. The bridge persists a unique binding and serializes runs within that session.
 
 ## Development
 

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from bridge.collab_format import MAX_COLLAB_MESSAGE_CHARS, CollabFormatError
 from bridge.service import Bridge, slack_post_reply
 from bridge.state import State
-from tests.test_pending_lifecycle import CFG, owner
+from tests.test_pending_lifecycle import CFG, FakeClient, FakeExecutor, owner
 
 TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 SPAN_COUNT = 7
@@ -26,11 +26,12 @@ class CollaborationFramingTests(unittest.TestCase):
     def bridge(self, config=CFG):
         return Bridge(
             state=self.state,
-            client=Mock(),
+            client=FakeClient(),
             config=config,
             self_user_id="USELF",
             self_bot_id="BSELF",
             post_reply=slack_post_reply(self.slack),
+            collaboration_executor=FakeExecutor(FakeClient()),
         )
 
     def stage_report(self):
@@ -71,7 +72,7 @@ class CollaborationFramingTests(unittest.TestCase):
         self.assertEqual({**payload, "body": original["body"]}, original)
         self.assertEqual(payload["scope"], ["Lens read-only diagnostics"])
         self.assertEqual((payload["exchange"], payload["budget"]), (1, 5))
-        bridge._client.run.assert_not_called()
+        self.assertEqual(bridge._client.runs, [])
 
     def test_impossible_limit_fails_without_posting_or_acknowledging(self):
         bridge = self.bridge(replace(CFG, collab_message_limit=30))

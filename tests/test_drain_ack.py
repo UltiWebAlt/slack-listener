@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from bridge.collab_commands import response_text
 from bridge.events import Incoming
 from bridge.history import SlackMessage
 from bridge.state import State
@@ -69,11 +70,16 @@ class DrainAckTests(unittest.TestCase):
         self.assertEqual(self.monitor_keys(), [])
 
     def test_replayed_page_does_not_duplicate_delivery(self):
-        self.start()
-        page = (SlackMessage("C1", "50.000100", "50.000001", "<@UBRIDGE> lens: more", "ACHATGPT", "UOWNER", None, None),)
+        started = self.start()
         collab = self.collab()
-        collab.filter(page)
-        collab.receive(chatgpt(ts="50.000100", text="<@UBRIDGE> lens is healthy"))
+        self.assertIsNotNone(self.state.claim_pending(started.session))
+        self.assertIsNotNone(self.state.answer_pending(started.session, "lens: findings"))
+        request = collab._outstanding(started.session)
+        text = response_text(request.session, request.correlation_id, "terminate", "")
+        page = (SlackMessage("C1", "50.000100", "50.000001", text, "ACHATGPT", "UOWNER", None, None),)
+        self.assertEqual(len(collab.filter(page)), 1)
+        event = chatgpt(ts="50.000100", text=text)
+        self.assertEqual(collab.receive(event).kind, "terminate")
         first = collab.peek()
         self.state.stage_collaboration(
             [(d.key, d.text or "", d.payload) for d in first],
@@ -81,14 +87,10 @@ class DrainAckTests(unittest.TestCase):
             consume=tuple(d.key for d in first),
         )
         staged_first = list(self.collab_staged())
-        collab.filter(page)
-        collab.receive(chatgpt(ts="50.000100", text="<@UBRIDGE> lens is healthy"))
-        second = collab.peek()
-        self.state.stage_collaboration(
-            [(d.key, d.text or "", d.payload) for d in second],
-            fallback_thread="50.000001",
-            consume=tuple(d.key for d in second),
-        )
+        self.assertEqual(len(staged_first), 2)
+        self.assertEqual(collab.filter(page), ())
+        self.assertNotEqual(collab.receive(event).kind, "terminate")
+        self.assertEqual(collab.peek(), [])
         self.assertEqual(self.collab_staged(), staged_first)
 
     def test_terminal_envelope_still_consumes_pending(self):

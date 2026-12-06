@@ -2,8 +2,10 @@ import threading
 import unittest
 from dataclasses import replace
 
+from bridge.collab_commands import response_text
 from bridge.history import SlackApiError
 from bridge.service import Bridge
+from tests.test_pending_lifecycle import FakeExecutor
 from tests.test_service import CFG, SELF_BOT, SELF_USER, FakeClient, FakePost
 
 POLLED_TS = "1796577802.730489"
@@ -44,6 +46,11 @@ class PollFedCollaboration:
     def filter(self, messages):
         self.filtered.extend(messages)
         return messages
+
+    def receive(self, event):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(kind="ignore")
 
     def drain(self):
         return []
@@ -108,6 +115,7 @@ class PollingResilienceTests(unittest.TestCase):
             self_bot_id=SELF_BOT,
             post_reply=FakePost(),
             poller=poller,
+            collaboration_executor=FakeExecutor(FakeClient()),
         )
 
     def test_recoverable_poll_exception_does_not_kill_worker(self):
@@ -131,7 +139,16 @@ class PollingResilienceTests(unittest.TestCase):
     def test_polling_recovers_after_transient_failure(self):
         from bridge.history import SlackMessage
 
-        message = SlackMessage("CTEST", POLLED_TS, None, "collab reply", "ACHATGPT", "UCHATGPT", None, None)
+        message = SlackMessage(
+            "CTEST",
+            POLLED_TS,
+            None,
+            response_text(1, "0123456789abcdef", "answer", "lens: found it"),
+            "ACHATGPT",
+            "UCHATGPT",
+            None,
+            None,
+        )
         poller = RecoveringPoller([SlackApiError("history", transient=True)], [message])
         state = PollFedState(checkpoint="100.000001")
         bridge = self.build(poller, state=state)

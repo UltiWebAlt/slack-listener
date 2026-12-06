@@ -57,7 +57,7 @@ class PollerStringCheckpointTests(unittest.TestCase):
 
 
 def _start_event(ts="1796589471.922339"):
-    return Incoming(f"T:C:{ts}", ts, "<@UBRIDGE> lens diagnostics: why errors", "owner", "wake", False)
+    return Incoming(f"T:C:{ts}", ts, "<@UBRIDGE> collab start lens diagnostics: why errors", "owner", "wake", False)
 
 
 class SessionInitCheckpointTests(unittest.TestCase):

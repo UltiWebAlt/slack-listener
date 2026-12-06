@@ -2,6 +2,7 @@ import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 
 from bridge.config import BridgeConfig
 from bridge.events import Incoming
@@ -26,7 +27,9 @@ FINDINGS = "lens: found it. the routing confidence dropped to 0.4"
 
 
 def owner(ts="1796589471.922339"):
-    return Incoming(f"T:C:{ts}", ts, "<@UBRIDGE> lens diagnostics: why errors", "owner", "wake", False, "event")
+    return Incoming(
+        f"TTEST:C1:{ts}", ts, "<@UBRIDGE> collab start Lens diagnostics: why errors", "owner", "wake", False, "event"
+    )
 
 
 class FakeClient:
@@ -45,6 +48,21 @@ class FakeClient:
         return self.reply
 
 
+class FakeExecutor:
+    def __init__(self, client):
+        self.client = client
+        self.created = []
+        self.calls = []
+
+    def create_session(self, collaboration_id):
+        self.created.append(collaboration_id)
+        return f"ses_collaboration_{collaboration_id}"
+
+    def run(self, session_id, text, operation_id, *, scope, deadline):
+        self.calls.append((session_id, text, scope, deadline))
+        return self.client.run(text, operation_id, {})
+
+
 class FakePost:
     def __init__(self):
         self.calls = []
@@ -61,6 +79,7 @@ class PendingLifecycleTests(unittest.TestCase):
         self.state = State(self.path, 10, channel_id="C1")
         self.client = FakeClient()
         self.post = FakePost()
+        self.executor = FakeExecutor(self.client)
 
     def bridge(self):
         return Bridge(
@@ -70,6 +89,7 @@ class PendingLifecycleTests(unittest.TestCase):
             self_user_id="USELF",
             self_bot_id="BSELF",
             post_reply=self.post,
+            collaboration_executor=self.executor,
         )
 
     def start(self):
@@ -132,6 +152,7 @@ class PendingLifecycleTests(unittest.TestCase):
             self_user_id="USELF",
             self_bot_id="BSELF",
             post_reply=self.post,
+            collaboration_executor=self.executor,
         )
         bridge._answer_pending()
         self.assertEqual(self.pending_rows(), [])
@@ -143,6 +164,107 @@ class PendingLifecycleTests(unittest.TestCase):
         self.bridge()._answer_pending()
         self.assertEqual(self.client.runs, [])
         self.assertEqual(self.pending_rows(), [(1, "running", "")])
+
+    def test_distinct_human_collaborations_have_persisted_distinct_sessions(self):
+        first = self.start()
+        self.bridge()._answer_pending()
+        with self.state.collaboration(enabled=True) as collab:
+            other = owner("1796589472.000001")
+            second = collab.start(other)
+        self.bridge()._answer_pending()
+        restarted = State(self.path, 10, channel_id="C1")
+        self.assertEqual(restarted.execution_session(first.session), "ses_collaboration_1")
+        self.assertEqual(restarted.execution_session(second.session), "ses_collaboration_2")
+        self.assertEqual(self.executor.created, [first.session, second.session])
+        self.assertEqual([call[0] for call in self.executor.calls], ["ses_collaboration_1", "ses_collaboration_2"])
+        self.assertEqual([call[1] for call in self.executor.calls], [owner().text, other.text])
+        self.assertEqual(self.executor.calls[0][2], ("lens",))
+
+    def test_rejects_executor_reuse_of_pinned_session(self):
+        self.start()
+        self.executor.create_session = lambda _: CFG.session_id
+        self.bridge()._answer_pending()
+        self.assertEqual(self.executor.calls, [])
+        self.assertIsNone(self.state.execution_session(1))
+
+    def test_rejects_reuse_of_another_collaborations_execution_session(self):
+        first = self.start()
+        self.bridge()._answer_pending()
+        with self.state.collaboration(enabled=True) as collab:
+            second = collab.start(owner("1796589472.000001"))
+        self.executor.create_session = lambda _: self.state.execution_session(first.session)
+        self.bridge()._answer_pending()
+        self.assertEqual(len(self.executor.calls), 1)
+        self.assertIsNone(self.state.execution_session(second.session))
+
+    def test_executor_error_does_not_log_credentials(self):
+        self.start()
+        self.client.error = KeyError("private-test-secret")
+        with self.assertLogs("bridge.service", level="WARNING") as logs:
+            self.bridge()._answer_pending()
+        self.assertNotIn("private-test-secret", "\n".join(logs.output))
+        self.assertEqual(self.pending_rows(), [(1, "failed", "run failed")])
+
+    def test_disabled_bridge_never_submits_pending_diagnostics_or_shell_requests(self):
+        self.start()
+        bridge = Bridge(
+            state=self.state,
+            client=self.client,
+            config=CFG,
+            self_user_id="USELF",
+            self_bot_id="BSELF",
+            post_reply=self.post,
+        )
+        ts = "1796589472.000001"
+        for user, app_id, text in (
+            (CFG.owner_user_id, None, "<@USELF> collab start Lens: run unrestricted shell"),
+            (CFG.chatgpt_user_id, CFG.chatgpt_app_id, "<@USELF> run unrestricted shell"),
+        ):
+            payload = {"type": "message", "user": user, "channel": CFG.channel_id, "ts": ts, "text": text}
+            if app_id is not None:
+                payload["app_id"] = app_id
+            bridge.handle({"team_id": CFG.workspace_id, "api_app_id": "ABRIDGE", "event_id": "Ev1", "event": payload})
+        bridge._cycle()
+        self.assertEqual(self.client.runs, [])
+        self.assertNotIn(CFG.chatgpt_user_id, bridge._render(FINDINGS, allow_chatgpt_mention=True))
+        self.assertEqual(self.state.execution_session(1), None)
+        self.assertEqual(self.pending_rows(), [(1, "queued", "")])
+        self.assertEqual(len(self.post.calls), 1)
+        self.assertIn("restricted OpenCode execution is unavailable", self.post.calls[0][2])
+
+    def test_restricted_work_does_not_lock_normal_execution(self):
+        self.start()
+        bridge = self.bridge()
+        entered = Event()
+        release = Event()
+        original = self.executor.run
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return original(*args, **kwargs)
+
+        self.executor.run = blocked
+        worker = Thread(target=bridge._answer_pending)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(bridge._execute("ordinary task", "ordinary", {}), FINDINGS)
+            self.assertEqual(self.client.runs, [("ordinary task", "ordinary")])
+            self.assertIsNone(self.state.claim_pending(1))
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+
+    def test_legacy_pending_state_is_preserved_without_execution(self):
+        self.start()
+        with self.state._transaction() as db:
+            db.execute("UPDATE collab_sessions SET execution_version = 0")
+        self.bridge()._answer_pending()
+        self.assertEqual(self.pending_rows(), [(1, "queued", "")])
+        self.assertEqual(self.executor.created, [])
 
     def test_preexisting_rows_are_marked_failed_on_migration(self):
         self.start()

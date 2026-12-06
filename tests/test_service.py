@@ -4,9 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from app import build_bridge
 from bridge.config import BridgeConfig
 from bridge.service import Bridge, _slack_web_client, create_app, slack_post_reply
 from bridge.state import Decision, State, StateScopeError
@@ -172,6 +173,11 @@ class BridgeTests(unittest.TestCase):
         state = FakeState()
         self.bridge(state)
         self.assertEqual(state.bound, ("TTEST", "CTEST", "ses_test"))
+
+    def test_startup_rejects_slack_credentials_for_another_workspace(self):
+        app = SimpleNamespace(client=SimpleNamespace(auth_test=lambda: {"team_id": "TOTHER"}))
+        with self.assertRaisesRegex(ValueError, "different workspace"):
+            build_bridge(app, CFG)
 
     def test_startup_rejects_persisted_state_from_another_scope(self):
         for workspace, channel, session in (

@@ -2,6 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from bridge.collab_commands import response_text
 from bridge.config import BridgeConfig
 from bridge.events import classify_polled
 from bridge.history import SlackMessage
@@ -45,10 +46,13 @@ class PolledReplyTests(unittest.TestCase):
         return request
 
     def test_filter_then_receive_accepts_the_same_message(self):
-        self.start()
+        started = self.start()
         collab = self.collab()
-        collab._set_flag("awaiting_agent", True)
-        message = agent("50.000010", text="<@UBRIDGE> lens: nominal")
+        self.assertIsNotNone(self.state.claim_pending(started.session))
+        self.assertIsNotNone(self.state.answer_pending(started.session, "lens: findings"))
+        request = collab._outstanding(started.session)
+        text = response_text(request.session, request.correlation_id, "answer", "lens: nominal")
+        message = agent("50.000010", text=text)
         kept = collab.filter((message,))
         self.assertEqual(len(kept), 1)
         event = classify_polled(_polled_shape(kept[0]), self.config, "UBRIDGE", "BBRIDGE")
@@ -92,14 +96,18 @@ class CheckpointConsumptionTests(unittest.TestCase):
         self.assertNotEqual(collab.filter(page), ())
 
     def test_reply_after_an_clamped_request_is_acquired(self):
-        self.start()
+        started = self.start()
         collab = self.collab()
-        collab._set_flag("awaiting_agent", True)
-        outcome = collab.receive(chatgpt(ts="50.000001", text="<@UBRIDGE> lens: nominal"))
+        self.assertIsNotNone(self.state.claim_pending(started.session))
+        self.assertIsNotNone(self.state.answer_pending(started.session, "lens: findings"))
+        request = collab._outstanding(started.session)
+        text = response_text(request.session, request.correlation_id, "answer", "lens: nominal")
+        outcome = collab.receive(chatgpt(ts="50.000003", text=text))
         self.assertEqual(outcome.kind, "run")
-        self.assertIsNotNone(collab.record_reply(outcome.session, "50.000001", "lens: nominal", correlation="x"))
+        self.assertIsNotNone(self.state.claim_pending(outcome.session))
+        self.assertIsNotNone(self.state.answer_pending(outcome.session, "lens: nominal"))
         collab.record_checkpoint("50.090000")
-        self.assertEqual(collab.acquisition_floor(collab.checkpoint()), "50.000001")
+        self.assertEqual(collab.acquisition_floor(collab.checkpoint()), "50.000003")
         page = (agent("50.060000"),)
         self.assertNotEqual(collab.filter(page), ())
 

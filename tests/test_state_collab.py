@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from bridge.collab_commands import parse_response, parse_start
+from bridge.collab_commands import parse_response, parse_start, response_text
 from bridge.events import Incoming
 from bridge.state import State
 
@@ -10,10 +10,10 @@ from bridge.state import State
 class CommandParsingTests(unittest.TestCase):
     def test_start_requires_a_diagnostic_word(self):
         self.assertIsNone(parse_start("<@UBRIDGE> please help"))
-        self.assertIsNotNone(parse_start("<@UBRIDGE> lens diagnostics"))
+        self.assertIsNotNone(parse_start("<@UBRIDGE> collab start lens diagnostics"))
 
     def test_start_records_scope_owners_and_budget(self):
-        start = parse_start("<@UBRIDGE> <@UOWNER> switchyard diagnostics, except litellm, Three exchanges")
+        start = parse_start("<@UBRIDGE> <@UOWNER> collab start switchyard diagnostics, except litellm, Three exchanges")
         self.assertEqual(start.scope, ("switchyard",))
         self.assertEqual(start.excluded, ("litellm",))
         self.assertEqual(start.owners, ("UBRIDGE", "UOWNER"))
@@ -21,13 +21,13 @@ class CommandParsingTests(unittest.TestCase):
         self.assertEqual(start.minutes, 5)
 
     def test_start_caps_exchange_request(self):
-        self.assertEqual(parse_start("<@UBRIDGE> lens diagnostics, 99 exchanges").exchanges, 5)
+        self.assertEqual(parse_start("<@UBRIDGE> collab start lens diagnostics, 99 exchanges").exchanges, 5)
 
     def test_response_terminate_is_recognised(self):
-        self.assertEqual(parse_response("<@UBRIDGE> collab terminate lens").intent, "terminate")
+        self.assertEqual(parse_response(response_text(1, "1" * 16, "terminate", "")).intent, "terminate")
 
-    def test_plain_answer_is_a_response(self):
-        self.assertEqual(parse_response("<@UBRIDGE> lens errors are gone").intent, "answer")
+    def test_plain_answer_is_rejected(self):
+        self.assertIsNone(parse_response("<@UBRIDGE> lens errors are gone"))
 
 
 class PendingDeliveryTests(unittest.TestCase):
@@ -39,7 +39,9 @@ class PendingDeliveryTests(unittest.TestCase):
 
     def start(self):
         return self.state.collaboration(enabled=True).start(
-            Incoming("event-1.000001", "1.000001", "<@UBRIDGE> lens diagnostics", "owner", "wake", False, "event")
+            Incoming(
+                "event-1.000001", "1.000001", "<@UBRIDGE> collab start lens diagnostics", "owner", "wake", False, "event"
+            )
         )
 
     def test_mark_pending_then_answer_records_an_exchange(self):

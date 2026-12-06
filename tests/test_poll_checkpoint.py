@@ -1,13 +1,16 @@
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from bridge.collab_commands import response_text
 from bridge.config import BridgeConfig
 from bridge.events import Incoming
 from bridge.history import SlackMessage
 from bridge.service import Bridge
 from bridge.state import State
+from tests.test_pending_lifecycle import FakeExecutor
 
 CFG = BridgeConfig(
     workspace_id="TTEST",
@@ -25,7 +28,9 @@ CFG = BridgeConfig(
 
 
 def owner(ts="1796589471.922339"):
-    return Incoming(f"T:C:{ts}", ts, "<@UBRIDGE> lens diagnostics: why errors", "owner", "wake", False, "event")
+    return Incoming(
+        f"TTEST:C1:{ts}", ts, "<@UBRIDGE> collab start Lens diagnostics: why errors", "owner", "wake", False, "event"
+    )
 
 
 class FakePoller:
@@ -73,7 +78,8 @@ class FakePost:
 _FINDINGS = "lens: found it. the routing confidence dropped to 0.4"
 
 
-def reply(ts, *, thread_ts="1796589471.922339", text="<@UBRIDGE> lens: found it"):
+def reply(ts, session, correlation, *, thread_ts="1796589471.922339", intent="answer", body="lens: found it"):
+    text = response_text(session, correlation, intent, body)
     return SlackMessage("C1", ts, thread_ts, text, "ACHATGPT", "UCHATGPT", "BCHATGPT", "bot_message")
 
 
@@ -85,6 +91,7 @@ class PollCheckpointTests(unittest.TestCase):
         self.state = State(self.path, 10, channel_id="C1")
         self.post = FakePost()
         self.client = FakeClient()
+        self.executor = FakeExecutor(self.client)
 
     def bridge(self, poller):
         return Bridge(
@@ -95,6 +102,7 @@ class PollCheckpointTests(unittest.TestCase):
             self_bot_id="BSELF",
             post_reply=self.post,
             poller=poller,
+            collaboration_executor=self.executor,
         )
 
     def start(self):
@@ -102,6 +110,10 @@ class PollCheckpointTests(unittest.TestCase):
             request = collab.start(owner())
         self.assertIsNotNone(request)
         self.request = request
+        bridge = self.bridge(FakePoller())
+        bridge._answer_pending()
+        bridge._flush()
+        self.first_envelope = self.posted_envelopes()[0]
         return request
 
     def checkpoint(self):
@@ -126,7 +138,13 @@ class PollCheckpointTests(unittest.TestCase):
 
     def test_advances_after_filtering_whole_page(self):
         self.start()
-        poller = FakePoller([reply("1796589480.000001"), reply("1796589481.500000")], advanced="1796589481.500000")
+        poller = FakePoller(
+            [
+                reply("1796589480.000001", self.first_envelope["session"], self.first_envelope["correlation"]),
+                reply("1796589481.500000", self.first_envelope["session"], self.first_envelope["correlation"]),
+            ],
+            advanced="1796589481.500000",
+        )
         self.bridge(poller)._poll()
         self.assertEqual(self.checkpoint(), "1796589481.500000")
 
@@ -145,7 +163,7 @@ class PollCheckpointTests(unittest.TestCase):
 
     def test_polled_reply_is_processed_and_delivered_once(self):
         self.start()
-        poller = FakePoller([reply("1796589480.000001")])
+        poller = FakePoller([reply("1796589480.000001", self.first_envelope["session"], self.first_envelope["correlation"])])
         bridge = self.bridge(poller)
         bridge._cycle()
         bridge._cycle()
@@ -153,14 +171,61 @@ class PollCheckpointTests(unittest.TestCase):
         self.assertEqual(len(in_thread), 1)
         self.assertIn("found it", in_thread[0]["body"])
         self.assertEqual(self.state.pending_sessions(), [])
+        with self.state._transaction() as db:
+            exchanges = db.execute("SELECT session, correlation_id FROM collab_exchanges ORDER BY rowid").fetchall()
+        self.assertEqual(
+            [(row[0], row[1]) for row in exchanges],
+            [(self.first_envelope["session"], self.first_envelope["correlation"])],
+        )
         self.assertNotEqual(self.client.runs[-1][1], "collabC1" + self.request.correlation_id)
         self.assertEqual(len(self.client.runs), 2)
         self.assertEqual([envelope["opencode_collab"] for envelope in self.posted_envelopes()], ["request", "request"])
+        self.assertEqual([call[0] for call in self.executor.calls], [f"ses_collaboration_{self.request.session}"] * 2)
+        self.assertEqual(self.executor.created, [self.request.session])
+        self.assertEqual(self.state.execution_session(self.request.session), f"ses_collaboration_{self.request.session}")
         self.assertEqual(self.checkpoint(), "1796589480.000001")
+
+    def test_polled_termination_closes_collaboration_without_another_run(self):
+        self.start()
+        termination = reply(
+            "1796589480.000001",
+            self.first_envelope["session"],
+            self.first_envelope["correlation"],
+            intent="terminate",
+            body="",
+        )
+        poller = FakePoller([termination])
+        bridge = self.bridge(poller)
+
+        bridge._cycle()
+        bridge._cycle()
+
+        with self.state.collaboration(enabled=True) as collab:
+            self.assertEqual(collab.terminal(self.request.session), "terminated by agent")
+        terminal = [envelope for envelope in self.posted_envelopes() if envelope["opencode_collab"] == "terminate"]
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(terminal[0]["session"], self.first_envelope["session"])
+        self.assertEqual(len(self.executor.calls), 1)
+
+    def test_poll_rejects_ambiguous_cross_session_and_cross_thread_replies(self):
+        self.start()
+        session = self.first_envelope["session"]
+        correlation = self.first_envelope["correlation"]
+        duplicate_header = reply("1796589480.000001", session, correlation)
+        duplicate_header = replace(duplicate_header, text=f"{duplicate_header.text}\ncorrelation: {correlation}")
+        wrong_session = reply("1796589480.000002", session + 1, correlation)
+        wrong_thread = reply("1796589480.000003", session, correlation, thread_ts="1796589472.000001")
+        bridge = self.bridge(FakePoller([duplicate_header, wrong_session, wrong_thread]))
+        bridge._cycle()
+        bridge._cycle()
+
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone(), (0,))
+        self.assertEqual(len(self.executor.calls), 1)
 
     def test_redelivered_page_is_deduplicated(self):
         self.start()
-        page = [reply("1796589480.000001")]
+        page = [reply("1796589480.000001", self.first_envelope["session"], self.first_envelope["correlation"])]
         poller = FakePoller(page)
         bridge = self.bridge(poller)
         bridge._cycle()

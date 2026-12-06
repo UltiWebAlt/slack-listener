@@ -9,7 +9,6 @@ from typing import Any
 from bridge.config import BridgeConfig, load_config
 from bridge.control import serve_control
 from bridge.discovery import discover
-from bridge.history import HistoryPoller, WebApiHistory
 from bridge.resilient import ResilientClient
 from bridge.service import Bridge, create_app, slack_post_reply
 from bridge.state import State
@@ -17,7 +16,8 @@ from bridge.state import State
 
 def build_bridge(app, config: BridgeConfig) -> Bridge:
     identity = app.client.auth_test()
-    poller = HistoryPoller(WebApiHistory(app.client)) if config.collab_enabled else None
+    if identity["team_id"] != config.workspace_id:
+        raise ValueError("Slack authentication returned a different workspace")
     return Bridge(
         state=State(config.state_path, config.max_bot_turns, channel_id=config.channel_id),
         client=ResilientClient(config.service_file, config.session_id, discover=discover),
@@ -25,7 +25,6 @@ def build_bridge(app, config: BridgeConfig) -> Bridge:
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
         post_reply=slack_post_reply(app.client),
-        poller=poller,
     )
 
 

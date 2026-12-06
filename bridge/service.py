@@ -1,9 +1,10 @@
 import logging
 import os
+import re
 from collections.abc import Callable
-from dataclasses import replace
+from contextlib import suppress
 from threading import Event, Lock, Thread
-from typing import Any
+from typing import Any, Protocol
 
 from bridge.collab_format import frame_delivery
 from bridge.config import BridgeConfig
@@ -21,11 +22,16 @@ _NO_PAUSED = "No paused threads to continue."
 _CHOOSE_PROMPT = "Multiple threads are paused. Continue one by thread ID:\n{choices}"
 _AUTORESUME_SECONDS = 10.0
 
-_READ_ONLY = (
-    "Read-only diagnostic turn inside a bounded, human-authorized collaboration session. "
-    "Report findings only: do not modify files, run anything that writes, or message Slack yourself. "
-    "Answer in plain text in this thread."
-)
+_COLLAB_UNAVAILABLE = "Collaboration is disabled because restricted OpenCode execution is unavailable."
+_COLLAB_COMMAND = re.compile(r"^\s*(?:<@[UW][A-Z0-9]+>\s*)*collab\s+(?:start|answer|terminate)\b", re.IGNORECASE)
+
+
+class RestrictedCollaborationExecutor(Protocol):
+    def create_session(self, collaboration_id: int) -> str: ...
+
+    def run(
+        self, session_id: str, text: str, operation_id: str, *, scope: tuple[str, ...], deadline: float
+    ) -> str | None: ...
 
 
 def _escape_slack_markup(text: str) -> str:
@@ -57,6 +63,7 @@ class Bridge:
         self_bot_id: str,
         post_reply: PostReply,
         poller: HistoryPoller | None = None,
+        collaboration_executor: RestrictedCollaborationExecutor | None = None,
     ):
         self._state = state
         self._client = client
@@ -65,6 +72,9 @@ class Bridge:
         self._self_bot_id = self_bot_id
         self._post_reply = post_reply
         self._poller = poller
+        self._collaboration_executor = collaboration_executor
+        if config.collab_enabled and collaboration_executor is None:
+            logger.warning(_COLLAB_UNAVAILABLE)
         self._lock = Lock()
         self._stop = Event()
         self._worker: Thread | None = None
@@ -82,10 +92,11 @@ class Bridge:
         event = classify_message()
         if event is None:
             return
-        if event.actor == "chatgpt" and self._config.collab_enabled:
-            with self._lock:
-                self._collaborate(event)
-            self._wake()
+        if event.actor == "chatgpt" and (self._config.collab_enabled or _COLLAB_COMMAND.match(event.text)):
+            if self._config.collab_enabled and self._collaboration_executor is not None:
+                with self._lock, self._state.collaboration(enabled=True) as collab:
+                    self._collaborate(collab, event)
+                    self._flush()
             return
         with self._lock:
             if event.actor == "owner" and self._owner(event):
@@ -95,61 +106,28 @@ class Bridge:
             self._dispatch(decision, event.text, event.root_ts, announce=True)
             self._flush()
 
-    def _collaborate(self, event: Incoming) -> str:
-        if not self._config.collab_enabled:
-            return "ignore"
-        with self._state.collaboration(enabled=True) as collab:
-            outcome = collab.receive(event)
-            event = replace(event, correlation=outcome.correlation_id or "")
-            if outcome.kind == "reject":
-                logger.warning("collaboration reply rejected for %s: %s", event.key, outcome.reason)
-            elif outcome.kind == "run" and outcome.session is not None:
-                self._state.mark_pending(
-                    outcome.session,
-                    outcome.correlation_id or "",
-                    f"Read-only follow-up. The analytical agent asked:\n{event.text}\nRetrieve the specific evidence requested using local read-only sources. Return concrete findings.",
-                    event.key_ts,
-                )
-                self._work = True
-            elif outcome.kind == "terminate" and outcome.session is not None:
-                logger.info("collaboration session %s terminated by agent", outcome.session)
-            deliveries = collab.drain()
-        self._state.stage_collaboration(
-            [(delivery.key, delivery.text or "", delivery.payload) for delivery in deliveries],
-            fallback_thread=event.root_ts,
-            consume=tuple(delivery.key for delivery in deliveries),
-        )
-        return outcome.kind
-
-    @staticmethod
-    def _answer_text(event: Incoming) -> str:
-        return f"In Slack thread {event.root_ts}, the collaborating agent ({event.correlation}) wrote:\n{event.text}"
+    def _collaborate(self, collab, event: Incoming) -> None:
+        outcome = collab.receive(event)
+        if outcome.kind == "reject":
+            logger.warning("collaboration reply rejected: %s", outcome.reason)
+        elif outcome.kind == "run":
+            self._wake()
 
     def _owner(self, event: Incoming) -> bool:
-        if not self._config.collab_enabled:
+        if not _COLLAB_COMMAND.match(event.text):
             return False
+        if not self._config.collab_enabled or self._collaboration_executor is None:
+            self._post(event.root_ts, _COLLAB_UNAVAILABLE)
+            return True
         with self._state.collaboration(enabled=True) as collab:
             if collab.terminate(event):
                 logger.info("collaboration terminated by owner for %s", event.root_ts)
-                deliveries = collab.drain()
-                self._state.stage_collaboration(
-                    [(delivery.key, delivery.text or "", delivery.payload) for delivery in deliveries],
-                    fallback_thread=event.root_ts,
-                    consume=tuple(delivery.key for delivery in deliveries),
-                )
                 return True
             request = collab.start(event)
             if request is not None:
                 logger.info("collaboration session %s started for %s", request.session, event.root_ts)
-                deliveries = collab.drain()
-                filtered = [
-                    (delivery.key, delivery.text or "", delivery.payload)
-                    for delivery in deliveries
-                    if delivery.payload.get("session") == request.session
-                ]
-                self._state.stage_collaboration(filtered, fallback_thread=event.root_ts)
-                return True
-        return False
+                self._wake()
+        return True
 
     def continue_thread(self, root_ts: str | None) -> Decision:
         with self._lock:
@@ -183,39 +161,64 @@ class Bridge:
                 logger.warning("bridge cycle failed", exc_info=True)
 
     def _cycle(self) -> None:
-        if not self._config.collab_enabled:
+        if not self._config.collab_enabled or self._collaboration_executor is None:
             return
         self._answer_pending()
+        self._poll()
         with self._lock:
             self._flush()
-            self._poll()
             self._resume_paused()
 
     def _answer_pending(self) -> None:
-        for session, _pending in self._state.pending_sessions():
+        executor = self._collaboration_executor
+        if not self._config.collab_enabled or executor is None:
+            return
+        for session, _ in self._state.pending_sessions():
             pending = self._state.claim_pending(session)
             if pending is None:
                 continue
-            try:
-                reply = self._execute(
-                    f"{pending['prompt']}\n\n{_READ_ONLY}",
+            reply = None
+            completed = False
+            with suppress(Exception):
+                if self._state.execution_authorization(session) is None:
+                    self._state.fail_pending(session, "authorization expired")
+                    continue
+                target = self._state.execution_session(session)
+                if target is None:
+                    target = executor.create_session(session)
+                    if not self._state.bind_execution_session(session, target):
+                        self._state.fail_pending(session, "session unavailable")
+                        continue
+                authorization = self._state.execution_authorization(session)
+                if authorization is None:
+                    self._state.fail_pending(session, "authorization expired")
+                    continue
+                scope, deadline = authorization
+                reply = executor.run(
+                    target,
+                    pending["prompt"],
                     f"collab{self._config.channel_id}{pending['correlation']}",
-                    self._metadata(None),
+                    scope=scope,
+                    deadline=deadline,
                 )
-            except Exception:
+                completed = True
+            if not completed:
                 self._state.fail_pending(session, "run failed")
-                logger.warning("collaboration run failed for session %s", session, exc_info=True)
+                logger.warning("collaboration run failed for session %s", session)
                 continue
-            if reply is None:
+            if not reply:
                 self._state.fail_pending(session, "empty reply")
                 logger.warning("collaboration run produced no reply for session %s", session)
                 continue
             with self._lock:
-                self._state.answer_pending(session, reply)
+                if self._state.execution_authorization(session) is not None:
+                    self._state.answer_pending(session, reply)
+                else:
+                    self._state.fail_pending(session, "authorization expired")
                 self._flush()
 
     def _poll(self) -> None:
-        if self._poller is None:
+        if self._poller is None or self._collaboration_executor is None:
             return
         with self._state.collaboration(enabled=True) as collab:
             collab.expire()
@@ -240,12 +243,7 @@ class Bridge:
         event = classify_polled(_polled_shape(message), self._config, self._self_user_id, self._self_bot_id)
         if event is None or event.actor != "chatgpt":
             return
-        outcome = collab.receive(event)
-        if outcome.kind == "reject":
-            logger.warning("polled collaboration reply rejected for %s: %s", event.key, outcome.reason)
-        elif outcome.kind == "run" and outcome.session is not None:
-            self._state.mark_pending(outcome.session, outcome.correlation_id or "", self._answer_text(event), event.key_ts)
-            self._work = True
+        self._collaborate(collab, event)
 
     def _resume_paused(self) -> None:
         while (root := self._state.next_due_root()) is not None:
@@ -257,7 +255,7 @@ class Bridge:
             logger.info("auto-resumed thread %s", root)
 
     def _flush(self) -> None:
-        if not self._config.collab_enabled:
+        if not self._config.collab_enabled or self._collaboration_executor is None:
             return
         with self._state.collaboration(enabled=True) as collab:
             deliveries = collab.drain()
@@ -320,7 +318,7 @@ class Bridge:
 
     def _render(self, reply: str, allow_chatgpt_mention: bool) -> str:
         text = _escape_slack_markup(reply)
-        if allow_chatgpt_mention:
+        if allow_chatgpt_mention and not self._config.collab_enabled:
             text = f"{text}\n\n<@{self._config.chatgpt_user_id}>"
         return text
 

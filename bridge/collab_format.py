@@ -25,6 +25,7 @@ class CollabFormatError(ValueError):
 @dataclass(frozen=True)
 class CollabMessage:
     kind: Literal["request", "terminate"]
+    session: int
     correlation: str
     exchange: int
     budget: int
@@ -41,6 +42,7 @@ def structured(message: CollabMessage) -> str:
     return _encode(
         {
             "opencode_collab": message.kind,
+            "session": message.session,
             "correlation": message.correlation,
             "exchange": message.exchange,
             "budget": message.budget,
@@ -58,8 +60,20 @@ def _decode(text: str, kind: str) -> dict:
         if (
             not isinstance(payload, dict)
             or payload.keys()
-            != {"opencode_collab", "correlation", "exchange", "budget", "expires_at", "scope", "read_only", "body"}
+            != {
+                "opencode_collab",
+                "session",
+                "correlation",
+                "exchange",
+                "budget",
+                "expires_at",
+                "scope",
+                "read_only",
+                "body",
+            }
             or payload["opencode_collab"] != kind
+            or type(payload["session"]) is not int
+            or payload["session"] < 1
             or not isinstance(payload["correlation"], str)
             or (kind == "request" and not payload["correlation"])
             or type(payload["exchange"]) is not int
