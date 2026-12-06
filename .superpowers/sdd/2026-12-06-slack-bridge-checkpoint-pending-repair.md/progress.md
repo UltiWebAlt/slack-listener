@@ -10,3 +10,5 @@ Task 1: complete (tests: python -m unittest discover -s tests -> 191 OK, ruff cl
 - Task 5 (drain stage-then-ack) in progress.
 - Task 5 complete (peek + stage_collaboration atomic ack, drain non-destructive). 216 tests OK, ruff clean. Commit 52e4cdc.
 - Task 6 (strict mock timestamp validation) in progress.
+- Task 6 complete (mock rejects zero/numeric/unsuffixed timestamps; AGENTS.md documents unittest runner). 219 tests OK, ruff clean. Commit recorded.
+- Task 7 (deploy + live verification) in progress.
