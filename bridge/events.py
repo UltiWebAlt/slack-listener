@@ -44,7 +44,13 @@ def classify(body: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str)
         user = event.get("user")
         if user == self_user_id or user != cfg.owner_user_id:
             return None
-        actor = "chatgpt" if event.get("app_id") == cfg.chatgpt_app_id else "owner"
+        app_id = event.get("app_id")
+        if app_id == cfg.chatgpt_app_id:
+            actor = "chatgpt"
+        elif app_id is None:
+            actor = "owner"
+        else:
+            return None
 
     text = event.get("text")
     if not _nonblank(text):

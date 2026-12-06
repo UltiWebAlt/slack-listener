@@ -59,6 +59,12 @@ class State:
                     session_id TEXT NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS metadata (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
 
     @contextmanager
     def _transaction(self, *, initialize: bool = False) -> Iterator[sqlite3.Connection]:
@@ -86,6 +92,21 @@ class State:
             elif stored != expected:
                 raise StateScopeError("state belongs to a different workspace, channel, or session")
 
+    def threaded_session(self, root_ts: str) -> bool:
+        with self._transaction() as db:
+            row = db.execute("SELECT 1 FROM metadata WHERE key = ?", (f"session_root:{root_ts}",)).fetchone()
+            return row is not None
+
+    def mark_threaded_session(self, root_ts: str) -> None:
+        with self._transaction() as db:
+            self._mark(db, root_ts)
+
+    def _mark(self, db: sqlite3.Connection, root_ts: str) -> None:
+        db.execute(
+            "INSERT INTO metadata (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+            (f"session_root:{root_ts}", "1"),
+        )
+
     def claim(self, event: Incoming) -> Decision:
         root = event.root_ts
         with self._transaction() as db:
@@ -98,12 +119,15 @@ class State:
 
             operation_id = _operation_id("event", event.key)
             if event.actor == "owner":
-                if event.intent == "continue":
-                    target = root if event.in_thread else None
-                    return self._continue(db, target, operation_id)
                 if event.intent == "wake":
                     self._reset(db, root)
                     return Decision("run", root, True, operation_id=operation_id)
+                if event.intent == "continue":
+                    return self._continue(db, root if event.in_thread else None, operation_id)
+                if not event.in_thread:
+                    return Decision("run", root, True, operation_id=operation_id)
+            elif event.intent == "continue":
+                return Decision("queue", root, operation_id=operation_id)
             elif event.intent == "wake":
                 spent, paused_at = db.execute(
                     "SELECT turns_spent, paused_at_claim FROM threads WHERE root_ts = ?", (root,)
@@ -124,7 +148,9 @@ class State:
                         return Decision("run", root, allow_mention, operation_id=operation_id)
             return Decision("queue", root, operation_id=operation_id)
 
-    def continue_thread(self, root_ts: str | None) -> Decision:
+    def continue_thread(self, root_ts: str | None, *, authorized: bool = True) -> Decision:
+        if not authorized:
+            return Decision("none", root_ts)
         with self._transaction() as db:
             return self._continue(db, root_ts)
 

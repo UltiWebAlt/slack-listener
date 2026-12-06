@@ -16,6 +16,7 @@ class BridgeConfig:
     state_path: Path
     control_socket: Path
     max_bot_turns: int
+    delegated_app_ids: tuple[str, ...] = ()
 
 
 def _required_text(values: dict, field: str) -> str:
@@ -39,16 +40,24 @@ def load_config(path: Path) -> BridgeConfig:
         raise ValueError("bridge config contains unknown fields")
 
     cap = values.get("max_bot_turns")
+    delegated = values.get("delegated_app_ids", ())
     if type(cap) is not int or cap <= 0:
         raise ValueError("max_bot_turns must be a positive integer")
 
-    text = {field: _required_text(values, field) for field in sorted(config_fields - {"max_bot_turns"})}
+    text = {field: _required_text(values, field) for field in sorted(config_fields - {"max_bot_turns", "delegated_app_ids"})}
     if not re.fullmatch(r"T[A-Z0-9]+", text["workspace_id"]):
         raise ValueError("workspace_id must be a Slack workspace ID")
     if not re.fullmatch(r"[CG][A-Z0-9]+", text["channel_id"]):
         raise ValueError("channel_id must be a Slack channel ID")
     if not re.fullmatch(r"A[A-Z0-9]+", text["chatgpt_app_id"]):
         raise ValueError("chatgpt_app_id must be a Slack app ID")
+    # Validate delegated app IDs if any
+    if delegated:
+        if not isinstance(delegated, (list, tuple)):
+            raise ValueError("delegated_app_ids must be a list or tuple of strings")
+        for app in delegated:
+            if not isinstance(app, str) or not re.fullmatch(r"A[A-Z0-9]+", app):
+                raise ValueError(f"delegated_app_id '{app}' must be a Slack app ID")
     for field in ("owner_user_id", "chatgpt_user_id"):
         if not re.fullmatch(r"[UW][A-Z0-9]+", text[field]):
             raise ValueError(f"{field} must be a Slack user ID")
@@ -70,4 +79,5 @@ def load_config(path: Path) -> BridgeConfig:
         state_path=state_path,
         control_socket=control_socket,
         max_bot_turns=cap,
+        delegated_app_ids=tuple(delegated),
     )

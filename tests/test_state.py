@@ -190,6 +190,42 @@ class StateTests(unittest.TestCase):
         independent.claim(self.event(first))
         self.assertEqual(independent.continue_thread(None).operation_id, first_resume.operation_id)
 
+    def test_delegated_agent_top_level_message_does_not_reset_the_budget(self):
+        state = State(self.path, 2)
+        for _ in range(2):
+            state.claim(self.event())
+        delegated = state.claim(self.event("3.000001", intent="queue", in_thread=False))
+        self.assertEqual(delegated.kind, "queue")
+        self.assertEqual(state.claim(self.event()).kind, "queue")
+
+    def test_delegated_agent_continue_does_not_reset_the_budget(self):
+        state = State(self.path, 1)
+        state.claim(self.event())
+        self.assertEqual(state.claim(self.event("2.000001", "chatgpt", "continue")).kind, "queue")
+
+    def test_delegated_agent_continue_queues_without_a_turn(self):
+        state = State(self.path, 1)
+        state.claim(self.event())
+        delegated = state.claim(self.event("2.000001", "chatgpt", "continue"))
+        self.assertEqual(delegated.kind, "queue")
+        self.assertFalse(delegated.allow_chatgpt_mention)
+        self.assertEqual(state.claim(self.event()).kind, "queue")
+
+    def test_unqualified_continue_requires_a_human_owner(self):
+        state = State(self.path, 1)
+        for root in ("1.000001", "2.000001"):
+            for _ in range(2):
+                state.claim(self.event(root))
+        self.assertEqual(state.claim(self.event("3.000001", "chatgpt", "continue", False)).kind, "queue")
+        self.assertEqual(len(state.continue_thread(None).choices), 2)
+
+    def test_unauthorized_control_continue_is_refused(self):
+        state = State(self.path, 1)
+        state.claim(self.event())
+        refused = state.continue_thread("1.000001", authorized=False)
+        self.assertEqual(refused.kind, "none")
+        self.assertEqual(state.claim(self.event()).kind, "queue")
+
     def test_chatgpt_cannot_reset_a_paused_thread(self):
         state = State(self.path, 1)
         state.claim(self.event())
