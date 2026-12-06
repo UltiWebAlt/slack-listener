@@ -46,6 +46,24 @@ DEFAULT_SCOPE = Scope()
 OutcomeKind = Literal["run", "queue", "reject", "ignore"]
 
 
+def _findings_body(text: str) -> str:
+    findings = text.strip()
+    if not findings:
+        return "Investigation produced no findings."
+    return f"Findings:\n{findings}\n\nAnalysis: is this sufficient, or what additional read-only evidence do you need?"
+
+
+def _investigation_prompt(scope: tuple[str, ...], excluded: tuple[str, ...]) -> str:
+    covered = ", ".join(scope)
+    blocked = f" Exclude: {', '.join(excluded)}." if excluded else ""
+    return (
+        f"Read-only diagnostic investigation. Retrieve actual evidence for the following scope: {covered}.{blocked} "
+        "Consult the local Lens API, LiteLLM REST read endpoints, installed Switchyard/LiteLLM source, "
+        "application and container logs, and effective configuration (redact credentials). "
+        "Return concrete findings (metrics, trace IDs, timestamps, error lines), not a plan."
+    )
+
+
 def diagnostics(text: str) -> Diagnostics | None:
     plain = _QUOTE_SPLIT.sub(" ", text)
     split = _EXCLUDE.search(plain)
@@ -311,9 +329,36 @@ class Collaboration:
         ).fetchone()[0]
         active = Active(session, event.root_ts, self._now() + seconds, budget, 0, seconds)
         request = self._new_request(active, event.key_ts, event.text)
-        self._set_flag("awaiting_agent", False)
-        self._envelope(request, active, "authorized scope opened; reply only with read-only diagnostics inside the scope")
+        self._set_flag("awaiting_agent", True)
+        self._enqueue_investigation(
+            session,
+            request.correlation_id,
+            event.root_ts,
+            start.scope,
+            start.excluded,
+        )
         return request
+
+    def _enqueue_investigation(
+        self,
+        session: int,
+        correlation: str,
+        root_ts: str,
+        scope: tuple[str, ...],
+        excluded: tuple[str, ...],
+    ) -> None:
+        self._db.execute(
+            "INSERT INTO collab_pending (session, correlation, prompt, reply_ts, question) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (session) DO UPDATE SET correlation = excluded.correlation, "
+            "prompt = excluded.prompt, reply_ts = excluded.reply_ts, question = excluded.question",
+            (
+                session,
+                correlation,
+                _investigation_prompt(scope, excluded),
+                root_ts,
+                "",
+            ),
+        )
 
     def terminate(self, event: Incoming) -> bool:
         if not self._enabled or event.actor != "owner" or not _TERMINATE.match(event.text):
@@ -381,9 +426,11 @@ class Collaboration:
         if covered is None:
             self._close(active, "out_of_scope", correlation=correlation)
             return None
-        request = self._new_request(active, thread_ts, text)
+        request = self._new_request(
+            active, thread_ts, text, correlation_id=correlation_hash(session, "reply", f"{thread_ts}:{active.spent}")
+        )
         self._db.execute("UPDATE collab_sessions SET deadline = ? WHERE session = ?", (request.deadline, session))
-        self._envelope(request, active, "reply recorded; awaiting the next in-scope response")
+        self._envelope(request, active, _findings_body(text))
         self._set_flag("awaiting_agent", True)
         if self._spent(session) >= active.budget:
             self._close(active, "budget exhausted", correlation=request.correlation_id)

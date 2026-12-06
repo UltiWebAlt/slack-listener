@@ -103,7 +103,10 @@ class Bridge:
                 logger.warning("collaboration reply rejected for %s: %s", event.key, outcome.reason)
             elif outcome.kind == "run" and outcome.session is not None:
                 self._state.mark_pending(
-                    outcome.session, outcome.correlation_id or "", self._answer_text(event), event.key_ts
+                    outcome.session,
+                    outcome.correlation_id or "",
+                    f"Read-only follow-up. The analytical agent asked:\n{event.text}\nRetrieve the specific evidence requested using local read-only sources. Return concrete findings.",
+                    event.key_ts,
                 )
                 self._work = True
             elif outcome.kind == "terminate" and outcome.session is not None:
@@ -135,10 +138,12 @@ class Bridge:
             if request is not None:
                 logger.info("collaboration session %s started for %s", request.session, event.root_ts)
                 deliveries = collab.drain()
-                self._state.stage_deliveries(
-                    [(delivery.key, delivery.text or "", delivery.payload) for delivery in deliveries],
-                    fallback_thread=event.root_ts,
-                )
+                filtered = [
+                    (delivery.key, delivery.text or "", delivery.payload)
+                    for delivery in deliveries
+                    if delivery.payload.get("session") == request.session
+                ]
+                self._state.stage_deliveries(filtered, fallback_thread=event.root_ts)
                 return True
         return False
 

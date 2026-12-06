@@ -161,7 +161,9 @@ class HistoryPoller:
         messages: list[SlackMessage] = []
         cursor = None
         for _ in range(self._max_pages):
-            page = self._with_retry(lambda cursor=cursor: self._history.replies(channel, root, oldest=oldest, cursor=cursor))
+            page = self._with_retry(
+                lambda cursor=cursor: self._history.replies(channel=channel, ts=root, oldest=oldest, cursor=cursor)
+            )
             messages.extend(page.messages)
             if not page.has_more or page.next_cursor is None:
                 break

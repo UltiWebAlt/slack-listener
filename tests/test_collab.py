@@ -96,9 +96,11 @@ class StartTests(Harness):
         self.assertEqual(request.deadline, 1300.0)
         self.assertEqual(request.ask_ts, "50.000001")
         target = self.collab().monitor_target()
-        self.assertEqual((target.roots, target.paused), (("50.000001",), False))
+        self.assertEqual((target.roots, target.paused), (("50.000001",), True))
         delivered = self.collab().drain()
-        self.assertEqual([d.key for d in delivered], [f"envelope:1:{request.correlation_id}"])
+        self.assertEqual(delivered, [])
+        pending = self.query("SELECT COUNT(*) FROM collab_pending WHERE session = 1")
+        self.assertEqual(pending[0][0], 1)
 
     def test_disabled_start_is_dormant(self):
         self.assertIsNone(self.collab(enabled=False).start(owner()))
@@ -128,7 +130,7 @@ class StartTests(Harness):
         collab = Collaboration(self.path, self.clock, enabled=True)
         self.addCleanup(collab.close)
         target = collab.monitor_target()
-        self.assertEqual((target.roots, target.paused), (("50.000001",), False))
+        self.assertEqual((target.roots, target.paused), (("50.000001",), True))
         self.assertEqual(collab.receive(chatgpt()).kind, "run")
         self.assertEqual(request.session, 1)
 
@@ -306,7 +308,7 @@ class MonitorTests(Harness):
 
     def test_monitor_waits_for_own_reply(self):
         request = self.start()
-        self.assertFalse(self.collab().monitor_target().paused)
+        self.assertTrue(self.collab().monitor_target().paused)
         self.arrive(chatgpt())
         self.collab().record_reply(1, "50.000002", "<@UBRIDGE> lens text", correlation=request.correlation_id)
         target = self.collab().monitor_target()
