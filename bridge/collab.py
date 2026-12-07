@@ -18,7 +18,17 @@ logger = logging.getLogger(__name__)
 
 EXCHANGE_BUDGET = 5
 EXCHANGE_SECONDS = 300
-REJECT_REASONS = frozenset({"out_of_scope", "sessions_disabled", "no_session", "session_closed", "expired", "unexpected"})
+REJECT_REASONS = frozenset(
+    {
+        "out_of_scope",
+        "sessions_disabled",
+        "no_session",
+        "session_closed",
+        "expired",
+        "unexpected",
+        "invalid collaboration response",
+    }
+)
 _DIAGNOSTICS = (
     (re.compile(r"\blens\b", re.IGNORECASE), "lens"),
     (re.compile(r"\blitellm\b", re.IGNORECASE), "litellm"),
@@ -449,9 +459,10 @@ class Collaboration:
             return Outcome("reject", key, event.root_ts, active.session, reason="unexpected")
 
         response = parse_response(event.text)
+        if response is None:
+            return Outcome("reject", key, event.root_ts, active.session, reason="invalid collaboration response")
         if (
-            response is None
-            or response.session != active.session
+            response.session != active.session
             or response.correlation != outstanding.correlation_id
             or not event.in_thread
             or event.root_ts != outstanding.root_ts
@@ -496,13 +507,16 @@ class Collaboration:
         if active.fixture:
             self._close(replace(active, spent=active.spent + 1), "transport test passed", correlation=response.correlation)
             return Outcome("terminate", response.correlation, event.root_ts, active.session)
-        self._enqueue_run(active.session, outstanding.correlation_id, response.body, event.key_ts, outstanding.question)
+        self._close(
+            replace(active, spent=active.spent + 1),
+            "diagnostic collaboration completed",
+            correlation=outstanding.correlation_id,
+        )
         return Outcome(
-            "run",
+            "terminate",
             correlation_id=outstanding.correlation_id,
             thread_ts=event.root_ts,
             session=active.session,
-            body=response.body,
         )
 
     def record_reply(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:
@@ -533,7 +547,14 @@ class Collaboration:
             self._db.execute("ROLLBACK")
             raise
 
-    def close_failed_read(self, session: int, correlation: str) -> None:
+    def close_failed_read(
+        self,
+        session: int,
+        correlation: str,
+        reason: Literal["diagnostic command denied", "diagnostic API read failed"],
+    ) -> None:
+        if reason not in ("diagnostic command denied", "diagnostic API read failed"):
+            raise ValueError("invalid diagnostic failure reason")
         self._db.execute("BEGIN IMMEDIATE")
         with self._db:
             row = self._db.execute(
@@ -544,7 +565,7 @@ class Collaboration:
             active = self._active(row["root_ts"]) if row else None
             if active is None or active.session != session:
                 return
-            self._close(active, "diagnostic read failed", correlation=correlation)
+            self._close(active, reason, correlation=correlation)
             self._db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
 
     def _record_reply_locked(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:

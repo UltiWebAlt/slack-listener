@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 
 from bridge.config import BridgeConfig
+from bridge.diagnostic_executor import DiagnosticDenied
 from bridge.diagnostic_reads import DiagnosticReadError
 from bridge.events import Incoming
 from bridge.service import Bridge
@@ -302,7 +303,26 @@ class PendingLifecycleTests(unittest.TestCase):
         terminal = json.loads(self.post.calls[0][2].splitlines()[1])
         self.assertEqual(terminal["opencode_collab"], "terminate")
         self.assertEqual(terminal["correlation"], request.correlation_id)
-        self.assertEqual(terminal["body"], "reason: diagnostic read failed")
+        self.assertEqual(terminal["body"], "reason: diagnostic API read failed")
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions").fetchone()[0], "closed")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0], 0)
+
+    def test_diagnostic_command_denial_is_not_classified_as_api_read_failure(self):
+        request = self.start()
+        self.client.error = DiagnosticDenied("command is not allowed")
+        bridge = self.bridge()
+        with self.assertLogs("bridge.service", level="WARNING") as logs:
+            bridge._answer_pending()
+            bridge._answer_pending()
+        self.assertNotIn("command is not allowed", "\n".join(logs.output))
+        self.assertEqual(len(self.executor.calls), 1)
+        self.assertEqual(self.pending_rows(), [])
+        self.assertEqual(len(self.post.calls), 1)
+        terminal = json.loads(self.post.calls[0][2].splitlines()[1])
+        self.assertEqual(terminal["opencode_collab"], "terminate")
+        self.assertEqual(terminal["correlation"], request.correlation_id)
+        self.assertEqual(terminal["body"], "reason: diagnostic command denied")
         with self.state._transaction() as db:
             self.assertEqual(db.execute("SELECT state FROM collab_sessions").fetchone()[0], "closed")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0], 0)

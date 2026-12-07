@@ -161,26 +161,31 @@ class PollCheckpointTests(unittest.TestCase):
         self.bridge(poller)._poll()
         self.assertEqual(self.checkpoint(), "1796589471.922339")
 
-    def test_polled_reply_is_processed_and_delivered_once(self):
+    def test_polled_analytical_reply_completes_and_delivers_terminal_once(self):
         self.start()
         poller = FakePoller([reply("1796589480.000001", self.first_envelope["session"], self.first_envelope["correlation"])])
         bridge = self.bridge(poller)
         bridge._cycle()
         bridge._cycle()
-        in_thread = [envelope for envelope in self.posted_envelopes() if envelope["exchange"] == 2]
-        self.assertEqual(len(in_thread), 1)
-        self.assertIn("found it", in_thread[0]["body"])
+        terminal = [envelope for envelope in self.posted_envelopes() if envelope["opencode_collab"] == "terminate"]
+        self.assertEqual(len(terminal), 1)
+        self.assertIn("diagnostic collaboration completed", terminal[0]["body"])
+        self.assertEqual(terminal[0]["correlation"], self.first_envelope["correlation"])
         self.assertEqual(self.state.pending_sessions(), [])
         with self.state._transaction() as db:
-            exchanges = db.execute("SELECT session, correlation_id FROM collab_exchanges ORDER BY rowid").fetchall()
+            exchanges = db.execute("SELECT session, correlation_id, answer FROM collab_exchanges ORDER BY rowid").fetchall()
+            request_state = db.execute(
+                "SELECT state FROM collab_requests WHERE session = ? AND correlation_id = ?",
+                (self.request.session, self.first_envelope["correlation"]),
+            ).fetchone()
         self.assertEqual(
-            [(row[0], row[1]) for row in exchanges],
-            [(self.first_envelope["session"], self.first_envelope["correlation"])],
+            [(row[0], row[1], row[2]) for row in exchanges],
+            [(self.first_envelope["session"], self.first_envelope["correlation"], "lens: found it")],
         )
-        self.assertNotEqual(self.client.runs[-1][1], "collabC1" + self.request.correlation_id)
-        self.assertEqual(len(self.client.runs), 2)
-        self.assertEqual([envelope["opencode_collab"] for envelope in self.posted_envelopes()], ["request", "request"])
-        self.assertEqual([call[0] for call in self.executor.calls], [f"ses_collaboration_{self.request.session}"] * 2)
+        self.assertEqual(request_state, ("answered",))
+        self.assertEqual(len(self.client.runs), 1)
+        self.assertEqual([envelope["opencode_collab"] for envelope in self.posted_envelopes()], ["request", "terminate"])
+        self.assertEqual([call[0] for call in self.executor.calls], [f"ses_collaboration_{self.request.session}"])
         self.assertEqual(self.executor.created, [self.request.session])
         self.assertEqual(self.state.execution_session(self.request.session), f"ses_collaboration_{self.request.session}")
         self.assertEqual(self.checkpoint(), "1796589480.000001")
@@ -233,4 +238,7 @@ class PollCheckpointTests(unittest.TestCase):
         poller.advanced = "1796589480.000001"
         bridge._cycle()
         in_thread = [envelope for envelope in self.posted_envelopes() if envelope["exchange"] == 2]
-        self.assertEqual(len(in_thread), 1)
+        terminal = [envelope for envelope in self.posted_envelopes() if envelope["opencode_collab"] == "terminate"]
+        self.assertEqual(len(in_thread), 0)
+        self.assertEqual(len(terminal), 1)
+        self.assertEqual(len(self.executor.calls), 1)

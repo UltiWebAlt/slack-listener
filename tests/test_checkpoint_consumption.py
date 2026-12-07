@@ -57,7 +57,8 @@ class PolledReplyTests(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         event = classify_polled(_polled_shape(kept[0]), self.config, "UBRIDGE", "BBRIDGE")
         outcome = collab.receive(event)
-        self.assertEqual(outcome.kind, "run")
+        self.assertEqual(outcome.kind, "terminate")
+        self.assertEqual(collab.terminal(outcome.session), "diagnostic collaboration completed")
 
 
 class CheckpointConsumptionTests(unittest.TestCase):
@@ -103,13 +104,11 @@ class CheckpointConsumptionTests(unittest.TestCase):
         request = collab._outstanding(started.session)
         text = response_text(request.session, request.correlation_id, "answer", "lens: nominal")
         outcome = collab.receive(chatgpt(ts="50.000003", text=text))
-        self.assertEqual(outcome.kind, "run")
-        self.assertIsNotNone(self.state.claim_pending(outcome.session))
-        self.assertIsNotNone(self.state.answer_pending(outcome.session, "lens: nominal"))
+        self.assertEqual(outcome.kind, "terminate")
+        self.assertEqual(collab.terminal(outcome.session), "diagnostic collaboration completed")
+        self.assertIsNone(self.outstanding_ts())
         collab.record_checkpoint("50.090000")
-        self.assertEqual(collab.acquisition_floor(collab.checkpoint()), "50.000003")
-        page = (agent("50.060000"),)
-        self.assertNotEqual(collab.filter(page), ())
+        self.assertEqual(collab.acquisition_floor(collab.checkpoint()), "50.090000")
 
     def test_floor_is_the_checkpoint_when_nothing_is_outstanding(self):
         collab = self.collab()

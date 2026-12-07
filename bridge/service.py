@@ -202,7 +202,7 @@ class Bridge:
             if pending is None:
                 continue
             reply = None
-            read_failed = False
+            failure_reason = None
             completed = False
             with suppress(Exception):
                 if self._state.execution_authorization(session) is None:
@@ -227,14 +227,16 @@ class Bridge:
                         scope=scope,
                         deadline=deadline,
                     )
-                except (DiagnosticReadError, DiagnosticDenied):
-                    read_failed = True
+                except DiagnosticDenied:
+                    failure_reason = "diagnostic command denied"
+                except DiagnosticReadError:
+                    failure_reason = "diagnostic API read failed"
                 completed = True
-            if read_failed:
+            if failure_reason is not None:
                 with self._lock, self._state.collaboration(enabled=True) as collab:
-                    collab.close_failed_read(session, pending["correlation"])
+                    collab.close_failed_read(session, pending["correlation"], reason=failure_reason)
                     self._flush()
-                logger.warning("diagnostic read failed for collaboration session %s", session)
+                logger.warning("%s for collaboration session %s", failure_reason, session)
                 continue
             if not completed:
                 self._state.fail_pending(session, "run failed")

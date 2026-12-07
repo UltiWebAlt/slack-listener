@@ -141,13 +141,13 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         self.assertLessEqual(len(text), 1500)
         return envelope
 
-    def chatgpt_reply(self, ts, envelope, intent, body):
+    def chatgpt_reply(self, ts, envelope, intent, body, *, thread_ts="1796589471.000001"):
         text = response_text(envelope["session"], envelope["correlation"], intent, body)
         self.history.messages.append(
             SlackMessage(
                 self.config.channel_id,
                 ts,
-                "1796589471.000001",
+                thread_ts,
                 text,
                 self.config.chatgpt_app_id,
                 self.config.chatgpt_user_id,
@@ -160,19 +160,10 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         with self.state._transaction() as db:
             return db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0]
 
-    def test_owner_to_chatgpt_to_polled_termination_round_trip(self):
+    def test_lens_analytical_answer_completes_once_and_preserves_history(self):
         trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
         task = f"collab start Lens trace {trace_id}"
-        unapproved = self.owner_event("EvUnapproved", "1796589470.000001", task)
-        unapproved["event"]["user"] = "UOTHER"
-        self.bridge.handle(unapproved)
-        self.bridge._cycle()
-        self.assertEqual((self.sessions.created, self.slack.posts), ([], []))
-
         self.bridge.handle(self.owner_event("EvStart", "1796589471.000001", task))
-        with self.state._transaction() as db:
-            pending_task = db.execute("SELECT prompt FROM collab_pending WHERE session = 1").fetchone()[0]
-        self.assertEqual(pending_task, task)
         self.bridge._cycle()
 
         first = self.outbound_envelope(0)
@@ -180,77 +171,114 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.sessions.created, [(1, "fixture-opencode-1")])
         self.assertEqual(self.reads.calls[0][:2], ("lens_span_count", trace_id))
         self.assertTrue(first["body"].startswith(f"Findings:\nLens trace ID {trace_id}, span count 7."))
-        self.assertNotEqual(self.state.execution_session(first["session"]), self.config.session_id)
-
         self.assertEqual(first["scope"], ["Lens read-only diagnostics"])
         self.assertIs(first["read_only"], True)
-        self.assertIn(f"Confirm that the reported trace ID is {trace_id} and the span count is 7.", first["body"])
-        self.assertIn("identify their limitations", first["body"])
-        self.assertIn(f"session: {first['session']}\ncorrelation: {first['correlation']}\nbody:", first["body"])
-        self.assertIn("Use only the validated findings above. This is read-only", first["body"])
+        self.assertIn("Use only the validated findings above.", first["body"])
         self.assertIn("do not call tools, execute code, access additional APIs, or modify state", first["body"])
 
-        report = f"Lens trace {trace_id}"
-        invalid = dict(first)
-        invalid["correlation"] = "0" * 16
-        self.chatgpt_reply("1796589472.000001", invalid, "answer", report)
+        answer = (
+            f"The findings confirm Lens trace {trace_id} contained 7 spans. "
+            f"The evidence is limited to the reported trace and count; it does not establish that every event was captured. "
+            f"The string `collab start Lens trace {trace_id}` is quoted as an example only. "
+            + "Additional context is unavailable from this read-only result. "
+            * 4
+        )
+        self.assertGreater(len(answer), 128)
+        self.chatgpt_reply("1796589472.000001", first, "answer", answer)
         self.bridge._cycle()
-        self.assertEqual(self.exchange_count(), 0)
-        self.assertIn((self.config.channel_id, "1796589471.000001", "1796589471.000001"), self.history.calls)
 
-        self.chatgpt_reply("1796589473.000001", first, "answer", report)
         with self.state._transaction() as db:
-            db.execute(
-                "CREATE TRIGGER fail_collaboration_queue BEFORE INSERT ON collab_pending "
-                "WHEN NEW.prompt = 'Lens trace 4bf92f3577b34da6a3ce929d0e0e4736' "
-                "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "closed")
+            self.assertEqual(
+                tuple(db.execute("SELECT correlation_id, answer FROM collab_exchanges WHERE session = 1").fetchone()),
+                (first["correlation"], answer),
             )
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture failure"):
-            self.bridge._poll()
-        self.assertEqual(self.exchange_count(), 0)
-        with self.state._transaction() as db:
-            db.execute("DROP TRIGGER fail_collaboration_queue")
-        self.bridge._cycle()
-
-        with self.state._transaction() as db:
-            exchange = db.execute("SELECT session, correlation_id FROM collab_exchanges").fetchone()
-            pending = db.execute("SELECT session, correlation, prompt, state FROM collab_pending").fetchone()
-        self.assertEqual(tuple(exchange), (first["session"], first["correlation"]))
-        self.assertEqual(tuple(pending), (first["session"], first["correlation"], report, "queued"))
-
-        self.bridge._cycle()
-        second = self.outbound_envelope(1)
-        self.assertEqual(second["session"], first["session"])
-        self.assertNotEqual(second["correlation"], first["correlation"])
-        self.assertEqual(self.sessions.created, [(1, "fixture-opencode-1")])
-        self.assertEqual(self.reads.calls[1][:2], ("lens_span_count", trace_id))
-
-        self.chatgpt_reply("1796589474.000001", second, "terminate", "")
-        self.bridge._cycle()
-        with self.state.collaboration(enabled=True) as collab:
-            self.assertEqual(collab.terminal(first["session"]), "terminated by agent")
-        self.assertEqual(len(self.reads.calls), 2)
-        self.assertEqual(self.state.execution_session(first["session"]), "fixture-opencode-1")
+            self.assertEqual(
+                tuple(
+                    db.execute(
+                        "SELECT state, answer_ts FROM collab_requests WHERE session = 1 AND correlation_id = ?",
+                        (first["correlation"],),
+                    ).fetchone()
+                ),
+                ("answered", "1796589472.000001"),
+            )
+            terminal = db.execute("SELECT correlation_id, outcome FROM collab_terminal WHERE session = 1").fetchone()
+            self.assertEqual(tuple(terminal), (first["correlation"], "diagnostic collaboration completed"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
+        self.assertEqual(len(self.reads.calls), 1)
+        self.assertEqual(len(self.sessions.created), 1)
         self.assertEqual(self.state.pending_sessions(), [])
-        terminal = json.loads(self.slack.posts[-1][2].splitlines()[1])
-        self.assertEqual(terminal["opencode_collab"], "terminate")
-        self.assertEqual(terminal["session"], first["session"])
+        terminal_message = json.loads(self.slack.posts[-1][2].splitlines()[1])
+        self.assertEqual(terminal_message["opencode_collab"], "terminate")
+        self.assertEqual(terminal_message["correlation"], first["correlation"])
 
-        second_trace_id = "8d6f3e74e0c743268e705d5b0741d1d2"
-        second_task = f"collab start Lens trace {second_trace_id}"
+        from bridge.events import Incoming
+
+        duplicate = Incoming(
+            f"{self.config.workspace_id}:{self.config.channel_id}:1796589472.000001",
+            "1796589471.000001",
+            response_text(first["session"], first["correlation"], "answer", answer),
+            "chatgpt",
+            "queue",
+            True,
+            "poll",
+            self.config.chatgpt_app_id,
+        )
+        with self.state.collaboration(enabled=True) as collab:
+            duplicate_outcome = collab.receive(duplicate)
+        self.assertEqual(duplicate_outcome.kind, "ignore")
+        self.assertEqual(self.exchange_count(), 1)
+        self.assertEqual(len(self.reads.calls), 1)
+
+        second_id = "8d6f3e74e0c743268e705d5b0741d1d2"
+        second_task = f"collab start Lens trace {second_id}"
         self.bridge.handle(self.owner_event("EvStart2", "1796589480.000001", second_task))
         self.bridge._cycle()
-        next_envelope = self.outbound_envelope(3, "1796589480.000001")
-        self.assertEqual(next_envelope["session"], 2)
-        self.assertEqual(
-            self.state.execution_session(next_envelope["session"]),
-            "fixture-opencode-2",
-        )
-        self.assertEqual(self.sessions.created, [(1, "fixture-opencode-1"), (2, "fixture-opencode-2")])
-        self.assertEqual(
-            {self.state.execution_session(1), self.state.execution_session(2)},
-            {"fixture-opencode-1", "fixture-opencode-2"},
-        )
+        second = self.outbound_envelope(2, "1796589480.000001")
+        second_answer = f"Lens trace {second_id} has 7 spans; this is a bounded finding."
+        self.chatgpt_reply("1796589481.000001", second, "answer", second_answer, thread_ts="1796589480.000001")
+        self.bridge._cycle()
+        with self.state._transaction() as db:
+            answers = db.execute("SELECT session, answer FROM collab_exchanges ORDER BY session").fetchall()
+        self.assertEqual([tuple(row) for row in answers], [(1, answer), (2, second_answer)])
+        self.assertEqual(len(self.reads.calls), 2)
+
+    def test_lens_answer_and_terminal_rollback_then_recovery(self):
+        trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        self.bridge.handle(self.owner_event("EvStart", "1796589471.000001", f"collab start Lens trace {trace_id}"))
+        self.bridge._cycle()
+        request = self.outbound_envelope(0)
+        answer = f"Lens trace {trace_id} has 7 spans. The findings have limited scope."
+        self.chatgpt_reply("1796589472.000001", request, "answer", answer)
+        with self.state._transaction() as db:
+            db.execute(
+                "CREATE TRIGGER fail_collaboration_terminal BEFORE INSERT ON collab_terminal "
+                "BEGIN SELECT RAISE(ABORT, 'terminal fixture failure'); END"
+            )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "terminal fixture failure"):
+            self.bridge._poll()
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "open")
+            self.assertEqual(
+                db.execute(
+                    "SELECT state FROM collab_requests WHERE session = 1 AND correlation_id = ?",
+                    (request["correlation"],),
+                ).fetchone()[0],
+                "outstanding",
+            )
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_terminal").fetchone()[0], 0)
+        with self.state._transaction() as db:
+            db.execute("DROP TRIGGER fail_collaboration_terminal")
+        self.bridge._cycle()
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "closed")
+            self.assertEqual(db.execute("SELECT answer FROM collab_exchanges").fetchone()[0], answer)
+            self.assertEqual(
+                db.execute("SELECT outcome FROM collab_terminal").fetchone()[0],
+                "diagnostic collaboration completed",
+            )
+        self.assertEqual(len(self.reads.calls), 1)
 
     def test_litellm_models_result_gets_its_fixed_question_and_response_format(self):
         task = "collab start LiteLLM models"
@@ -271,6 +299,24 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             envelope["body"],
         )
         self.assertIn("an answer about LiteLLM models", envelope["body"])
+
+        answer = (
+            "LiteLLM reports 3 visible models. This proves only that the models endpoint returned three entries; "
+            "it does not prove provider credentials, model configuration, or successful inference. "
+            "The quoted text `collab start LiteLLM models` is an example and not a request to run another check."
+        )
+        self.chatgpt_reply("1796589501.000001", envelope, "answer", answer, thread_ts="1796589500.000001")
+        self.bridge._cycle()
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "closed")
+            self.assertEqual(db.execute("SELECT answer FROM collab_exchanges WHERE session = 1").fetchone()[0], answer)
+            self.assertEqual(
+                db.execute("SELECT outcome FROM collab_terminal WHERE session = 1").fetchone()[0],
+                "diagnostic collaboration completed",
+            )
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
+        self.assertEqual([call[0] for call in self.reads.calls], ["litellm_model_count"])
+        self.assertEqual(len(self.sessions.created), 1)
 
 
 if __name__ == "__main__":

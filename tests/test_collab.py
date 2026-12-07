@@ -169,7 +169,7 @@ class StartTests(Harness):
         self.start()
         self.assertIsNone(self.collab().start(owner(ts="50.000002")))
 
-    def test_state_persists_across_reopen(self):
+    def test_state_persists_across_reopen_and_analytical_answer_completes(self):
         request = self.start()
         State(self.path, 10, channel_id="C1")
         collab = Collaboration(self.path, self.clock, enabled=True)
@@ -178,84 +178,45 @@ class StartTests(Harness):
         self.assertEqual((target.roots, target.paused), (("50.000001",), True))
         event = chatgpt()
         event = replace(event, text=response_text(request.session, request.correlation_id, "answer", "lens nominal"))
-        self.assertEqual(collab.receive(event).kind, "run")
+        self.assertEqual(collab.receive(event).kind, "terminate")
         self.assertEqual(request.session, 1)
+        self.assertEqual(collab.terminal(request.session), "diagnostic collaboration completed")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 1)
 
 
 class BudgetTests(Harness):
-    def test_each_reply_spends_one_exchange(self):
-        request = self.start()
-        for index in range(1, 5):
-            outcome = self.arrive(chatgpt(ts=f"50.00001{index}"))
-            self.assertEqual(outcome.kind, "run")
-            request = self.spend(request.session, correlation=request.correlation_id)
-            self.assertIsNotNone(request)
-            self.now += 1
-        self.assertEqual(self.arrive(chatgpt(ts="50.000015")).kind, "run")
-        self.assertIsNone(self.spend(request.session, correlation=request.correlation_id))
-        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 5)
+    def test_valid_answer_completes_before_maximum_exchange_budget(self):
+        request = self.start(event=owner(text="<@UBRIDGE> collab start lens diagnostics, five exchanges"))
+        self.assertEqual(self.query("SELECT exchange_budget FROM collab_sessions WHERE session = 1")[0][0], 5)
+        outcome = self.arrive(chatgpt(text="lens trace findings confirmed"))
+        self.assertEqual((outcome.kind, outcome.session), ("terminate", request.session))
+        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges WHERE session = 1")[0][0], 1)
+        self.assertEqual(self.collab().terminal(request.session), "diagnostic collaboration completed")
 
-    def test_sixth_exchange_is_refused(self):
-        request = self.start()
-        for index in range(1, 6):
-            self.assertEqual(self.arrive(chatgpt(ts=f"50.00001{index}")).kind, "run")
-            request = self.spend(request.session, correlation=request.correlation_id)
-            self.now += 1
-        self.assertEqual(self.collab().terminal(1), "budget exhausted")
-        self.assertEqual(self.collab().monitor_target().roots, ())
-
-    def test_budget_is_per_session_not_per_thread(self):
-        request = self.start()
-        for index in range(1, 4):
-            response_ts = "50.000011" if index == 1 else f"51.00000{index}"
-            self.assertEqual(self.arrive(chatgpt(ts=response_ts)).kind, "run")
-            request = self.spend(request.session, thread=f"51.00000{index}", correlation=request.correlation_id)
-            self.now += 1
-        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges WHERE session = 1")[0][0], 3)
-        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 3)
-
-    def test_budget_survives_restart(self):
-        request = self.start()
-        for index in range(1, 6):
-            self.arrive(chatgpt(ts=f"50.00001{index}"))
-            request = self.spend(request.session, correlation=request.correlation_id)
-            self.now += 1
-        State(self.path, 10, channel_id="C1")
-        collab = Collaboration(self.path, self.clock, enabled=True)
-        self.addCleanup(collab.close)
-        self.assertEqual(collab.receive(chatgpt(ts="50.000099")).kind, "reject")
-        self.assertIsNone(collab.start(owner(ts="50.000100", root="50.000002")))
-
-    def test_only_one_outstanding_request(self):
-        request = self.start()
-        self.assertEqual(self.arrive(chatgpt()).kind, "run")
-        self.assertIsNotNone(self.spend(request.session, correlation=request.correlation_id))
-        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_requests WHERE state = 'outstanding'")[0][0], 1)
-        self.assertIsNone(self.spend(request.session, correlation=request.correlation_id))
-
-    def test_requested_budget_is_honoured_and_capped(self):
-        request = self.start(event=owner(text="<@UBRIDGE> collab start lens diagnostics, two exchanges"))
-        self.arrive(chatgpt(ts="50.000002"))
-        self.assertIsNotNone(self.spend(request.session, correlation=request.correlation_id))
-        self.now += 1
-        self.assertEqual(self.arrive(chatgpt(ts="50.000003")).kind, "run")
-        self.assertIsNone(self.spend(request.session, correlation=request.correlation_id))
-        self.assertEqual(self.collab().terminal(1), "budget exhausted")
+    def test_requested_exchange_budget_is_stored_as_a_maximum_and_capped(self):
+        self.start(event=owner(text="<@UBRIDGE> collab start lens diagnostics, two exchanges"))
+        self.assertEqual(self.query("SELECT exchange_budget FROM collab_sessions WHERE session = 1")[0][0], 2)
         capped = parse_start("<@UBRIDGE> collab start lens diagnostics, 50 exchanges")
         self.assertEqual(capped.exchanges, 5)
 
+    def test_valid_answer_terminates_without_budget_exhaustion(self):
+        request = self.start()
+        self.assertEqual(self.arrive(chatgpt()).kind, "terminate")
+        self.assertEqual(self.collab().terminal(request.session), "diagnostic collaboration completed")
+        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_requests WHERE state = 'outstanding'")[0][0], 0)
+
 
 class ReceiveTests(Harness):
-    def test_first_reply_runs(self):
+    def test_first_reply_completes_the_single_operation(self):
         request = self.start()
         outcome = self.arrive(chatgpt())
-        self.assertEqual((outcome.kind, outcome.session), ("run", request.session))
-        self.assertIsNotNone(self.spend(request.session, correlation=request.correlation_id))
+        self.assertEqual((outcome.kind, outcome.session), ("terminate", request.session))
+        self.assertEqual(self.collab().terminal(request.session), "diagnostic collaboration completed")
 
     def test_missing_and_mismatched_correlations_are_rejected_without_spending(self):
         request = self.start()
         missing = replace(chatgpt(ts="50.000011"), text="collab answer\nsession: 1\nbody:\nlens nominal")
-        self.assertEqual(self.arrive(missing).reason, "unexpected")
+        self.assertEqual(self.arrive(missing).reason, "invalid collaboration response")
         wrong = replace(
             chatgpt(ts="50.000012"),
             text=response_text(request.session, "0" * 16, "answer", "lens nominal"),
@@ -263,25 +224,25 @@ class ReceiveTests(Harness):
         self.assertEqual(self.arrive(wrong).reason, "unexpected")
         self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 0)
         valid = chatgpt(ts="50.000013", text="<@UBRIDGE> lens nominal")
-        self.assertEqual(self.arrive(valid).kind, "run")
+        self.assertEqual(self.arrive(valid).kind, "terminate")
 
-    def test_delayed_previous_exchange_cannot_answer_current_request(self):
+    def test_delayed_previous_exchange_cannot_reopen_completed_session(self):
         request = self.start()
-        self.assertEqual(self.arrive(chatgpt()).kind, "run")
-        self.assertIsNotNone(self.spend(request.session, correlation=request.correlation_id))
+        self.assertEqual(self.arrive(chatgpt()).kind, "terminate")
         old = replace(
             chatgpt(ts="50.000021"), text=response_text(request.session, request.correlation_id, "answer", "lens stale")
         )
-        self.assertEqual(self.arrive(old).reason, "unexpected")
+        self.assertEqual(self.arrive(old).reason, "no_session")
         self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 1)
 
-    def test_response_body_is_recorded_exactly_for_the_open_code_run(self):
+    def test_response_body_is_recorded_exactly_as_the_analysis(self):
         self.start()
         body = "lens findings\nsecond evidence line"
         outcome = self.arrive(chatgpt(text=body))
-        self.assertEqual(outcome.body, body)
-        row = self.query("SELECT prompt FROM collab_pending WHERE session = 1")
+        self.assertEqual(outcome.kind, "terminate")
+        row = self.query("SELECT answer FROM collab_exchanges WHERE session = 1")
         self.assertEqual(row[0][0], body)
+        self.assertEqual(self.query("SELECT COUNT(*) FROM collab_pending WHERE session = 1")[0][0], 0)
 
     def test_out_of_scope_response_does_not_terminate_authorized_session(self):
         self.start()
@@ -290,12 +251,12 @@ class ReceiveTests(Harness):
         self.assertIsNone(self.collab().terminal(1))
         self.assertEqual(self.collab().monitor_target().roots, ("50.000001",))
 
-    def test_duplicate_reply_cannot_spend_two_turns(self):
+    def test_duplicate_reply_cannot_record_two_exchange_analyses(self):
         request = self.start()
-        self.assertEqual(self.arrive(chatgpt()).kind, "run")
-        self.spend(request.session, correlation=request.correlation_id)
+        self.assertEqual(self.arrive(chatgpt()).kind, "terminate")
         self.assertEqual(self.arrive(chatgpt(ts="50.000002", source="poll")).kind, "ignore")
         self.assertEqual(self.query("SELECT COUNT(*) FROM collab_exchanges")[0][0], 1)
+        self.assertEqual(self.collab().terminal(request.session), "diagnostic collaboration completed")
 
     def test_chatgpt_without_session_is_rejected(self):
         self.assertEqual(self.arrive(chatgpt()).reason, "no_session")
@@ -322,7 +283,7 @@ class ReceiveTests(Harness):
     def test_excluded_diagnostic_is_refused(self):
         self.start(event=owner(text="<@UBRIDGE> collab start lens diagnostics, except litellm"))
         self.assertEqual(self.arrive(chatgpt(text="<@UBRIDGE> litellm results")).reason, "out_of_scope")
-        self.assertEqual(self.arrive(chatgpt(ts="50.000010", text="<@UBRIDGE> lens results")).kind, "run")
+        self.assertEqual(self.arrive(chatgpt(ts="50.000010", text="<@UBRIDGE> lens results")).kind, "terminate")
 
     def test_agent_can_terminate(self):
         request = self.start()
@@ -354,15 +315,12 @@ class ExpiryTests(Harness):
             self.collab().record_reply(1, "50.000020", "<@UBRIDGE> lens: more", correlation=request.correlation_id)
         )
 
-    def test_each_request_expires_five_minutes_after_it_was_asked(self):
+    def test_successful_answer_closes_before_request_expiry(self):
         request = self.start()
         self.now = 1200.0
-        self.assertEqual(self.arrive(chatgpt(ts="50.000020")).kind, "run")
-        second = self.spend(1, correlation=request.correlation_id)
-        self.assertEqual(second.deadline, 1300.0)
-        self.now = second.deadline
-        self.assertEqual(len(self.collab().expire()), 1)
-        self.assertEqual(self.arrive(chatgpt(ts="50.000030")).reason, "no_session")
+        self.assertEqual(self.arrive(chatgpt(ts="50.000020")).kind, "terminate")
+        self.assertEqual(self.collab().terminal(request.session), "diagnostic collaboration completed")
+        self.assertEqual(self.collab().expire(), [])
 
     def test_expiry_emits_terminal_marker(self):
         request = self.start()
@@ -382,14 +340,15 @@ class MonitorTests(Harness):
         self.start()
         self.assertEqual(self.collab(enabled=False).monitor_target().roots, ())
 
-    def test_monitor_waits_for_own_reply(self):
-        request = self.start()
+    def test_monitor_stops_after_accepted_analytical_reply(self):
+        self.start()
         self.assertTrue(self.collab().monitor_target().paused)
-        self.arrive(chatgpt())
-        self.spend(1, correlation=request.correlation_id)
+        self.assertEqual(self.arrive(chatgpt()).kind, "terminate")
+        self.assertEqual(self.arrive(chatgpt()).kind, "ignore")
         target = self.collab().monitor_target()
-        self.assertTrue(target.paused)
-        self.assertEqual(target.checkpoint, "50.000001")
+        self.assertFalse(target.paused)
+        self.assertEqual(target.roots, ())
+        self.assertIsNone(target.checkpoint)
 
     def test_filter_keeps_only_new_in_scope_messages_once(self):
         self.start()
