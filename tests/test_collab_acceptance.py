@@ -179,8 +179,16 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         self.assertEqual(first["session"], 1)
         self.assertEqual(self.sessions.created, [(1, "fixture-opencode-1")])
         self.assertEqual(self.reads.calls[0][:2], ("lens_span_count", trace_id))
-        self.assertEqual(first["body"], f"Findings:\nLens trace ID {trace_id}, span count 7.")
+        self.assertTrue(first["body"].startswith(f"Findings:\nLens trace ID {trace_id}, span count 7."))
         self.assertNotEqual(self.state.execution_session(first["session"]), self.config.session_id)
+
+        self.assertEqual(first["scope"], ["Lens read-only diagnostics"])
+        self.assertIs(first["read_only"], True)
+        self.assertIn(f"Confirm that the reported trace ID is {trace_id} and the span count is 7.", first["body"])
+        self.assertIn("identify their limitations", first["body"])
+        self.assertIn(f"session: {first['session']}\ncorrelation: {first['correlation']}\nbody:", first["body"])
+        self.assertIn("Use only the validated findings above. This is read-only", first["body"])
+        self.assertIn("do not call tools, execute code, access additional APIs, or modify state", first["body"])
 
         report = f"Lens trace {trace_id}"
         invalid = dict(first)
@@ -243,6 +251,26 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             {self.state.execution_session(1), self.state.execution_session(2)},
             {"fixture-opencode-1", "fixture-opencode-2"},
         )
+
+    def test_litellm_models_result_gets_its_fixed_question_and_response_format(self):
+        task = "collab start LiteLLM models"
+        self.bridge.handle(self.owner_event("EvModels", "1796589500.000001", task))
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT prompt FROM collab_pending WHERE session = 1").fetchone()[0], task)
+        self.bridge._cycle()
+
+        envelope = self.outbound_envelope(0, "1796589500.000001")
+        self.assertEqual(envelope["scope"], ["LiteLLM read-only diagnostics"])
+        self.assertIs(envelope["read_only"], True)
+        self.assertEqual(self.reads.calls[0][0], "litellm_model_count")
+        self.assertIn("Findings:\nLiteLLM visible model count 3.", envelope["body"])
+        self.assertIn("Confirm the reported LiteLLM visible model count of 3.", envelope["body"])
+        self.assertIn("configuration, or successful inference", envelope["body"])
+        self.assertIn(
+            f"session: {envelope['session']}\ncorrelation: {envelope['correlation']}\nbody:",
+            envelope["body"],
+        )
+        self.assertIn("an answer about LiteLLM models", envelope["body"])
 
 
 if __name__ == "__main__":

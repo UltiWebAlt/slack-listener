@@ -126,6 +126,87 @@ class PendingLifecycleTests(unittest.TestCase):
             ).fetchone()
         self.assertIsNotNone(answered)
 
+    def _successful_diagnostic_waiting_for_followup_expiration(self):
+        self.start()
+        self.bridge()._answer_pending()
+        with self.state._transaction() as db:
+            db.execute("UPDATE collab_sessions SET deadline = 0 WHERE session = 1")
+            requests = db.execute(
+                "SELECT correlation_id, state, answer_ts, diagnostics FROM collab_requests "
+                "WHERE session = 1 ORDER BY CASE state WHEN 'answered' THEN 0 ELSE 1 END"
+            ).fetchall()
+        self.assertEqual([row[1] for row in requests], ["answered", "outstanding"])
+        self.assertTrue(requests[0][2])
+        self.assertTrue(requests[0][3])
+        return requests
+
+    def test_expiration_preserves_successful_diagnostic_and_records_outstanding_correlation(self):
+        requests = self._successful_diagnostic_waiting_for_followup_expiration()
+
+        with self.state.collaboration(enabled=True) as collab:
+            self.assertEqual(collab.expire(), [1])
+            self.assertEqual(collab.terminal(1), "expired")
+
+        with self.state._transaction() as db:
+            states = db.execute(
+                "SELECT correlation_id, state, answer_ts, diagnostics FROM collab_requests "
+                "WHERE session = 1 ORDER BY CASE state WHEN 'answered' THEN 0 ELSE 1 END"
+            ).fetchall()
+            terminal = db.execute(
+                "SELECT correlation_id FROM collab_terminal WHERE session = 1 AND outcome = 'expired'"
+            ).fetchone()
+        self.assertEqual(states[0][0], requests[0][0])
+        self.assertEqual(states[0][1:], tuple(requests[0][1:]))
+        self.assertEqual(states[1][0:2], (requests[1][0], "expired"))
+        self.assertEqual(terminal[0], requests[1][0])
+
+    def test_duplicate_expiration_is_idempotent(self):
+        self._successful_diagnostic_waiting_for_followup_expiration()
+
+        with self.state.collaboration(enabled=True) as collab:
+            self.assertEqual(collab.expire(), [1])
+            self.assertEqual(collab.expire(), [])
+
+        with self.state._transaction() as db:
+            terminals = db.execute("SELECT correlation_id, outcome FROM collab_terminal WHERE session = 1").fetchall()
+            states = db.execute(
+                "SELECT state FROM collab_requests WHERE session = 1 ORDER BY CASE state WHEN 'answered' THEN 0 ELSE 1 END"
+            ).fetchall()
+        self.assertEqual(terminals, [(self._last_request_correlation(), "expired")])
+        self.assertEqual(states, [("answered",), ("expired",)])
+
+    def test_expiration_rolls_back_atomically(self):
+        requests = self._successful_diagnostic_waiting_for_followup_expiration()
+        with self.state._transaction() as db:
+            db.execute(
+                "CREATE TRIGGER reject_expiration BEFORE INSERT ON collab_terminal "
+                "BEGIN SELECT RAISE(ABORT, 'expiration write failed'); END"
+            )
+
+        with (
+            self.state.collaboration(enabled=True) as collab,
+            self.assertRaisesRegex(sqlite3.IntegrityError, "expiration write failed"),
+        ):
+            collab.expire()
+
+        with self.state._transaction() as db:
+            session = db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()
+            states = db.execute(
+                "SELECT correlation_id, state FROM collab_requests WHERE session = 1 "
+                "ORDER BY CASE state WHEN 'answered' THEN 0 ELSE 1 END"
+            ).fetchall()
+            terminals = db.execute("SELECT * FROM collab_terminal WHERE session = 1").fetchall()
+            db.execute("DROP TRIGGER reject_expiration")
+        self.assertEqual(session[0], "open")
+        self.assertEqual(states, [(requests[0][0], "answered"), (requests[1][0], "outstanding")])
+        self.assertEqual(terminals, [])
+
+    def _last_request_correlation(self):
+        with self.state._transaction() as db:
+            return db.execute(
+                "SELECT correlation_id FROM collab_requests WHERE session = 1 AND state = 'expired'"
+            ).fetchone()[0]
+
     def test_empty_reply_is_retained_as_failed_and_not_retried(self):
         self.start()
         self.client.reply = None

@@ -56,8 +56,38 @@ def diagnostics(text: str) -> Diagnostics | None:
     return Diagnostics(tuple(covering), tuple(excluded))
 
 
-def _findings_body(text: str) -> str:
-    return text if text.startswith("Findings:") else f"Findings:\n{text.strip()}"
+def _diagnostic_request_body(text: str, request: "Request") -> str:
+    lens = re.fullmatch(r"Lens trace ID ([0-9a-f]{32}), span count ([0-9]+)\.", text)
+    models = re.fullmatch(r"LiteLLM visible model count ([0-9]+)\.", text)
+    if lens is not None:
+        trace_id, span_count = lens.groups()
+        question = (
+            f"Confirm that the reported trace ID is {trace_id} and the span count is {span_count}. "
+            "Explain what can be established from these findings and identify their limitations."
+        )
+        answer_hint = "an answer about the Lens trace"
+    elif models is not None:
+        (model_count,) = models.groups()
+        question = (
+            f"Confirm the reported LiteLLM visible model count of {model_count}. Explain what this establishes "
+            "about the models endpoint and identify what it cannot establish about model availability, "
+            "configuration, or successful inference."
+        )
+        answer_hint = "an answer about LiteLLM models"
+    else:
+        question = "Explain what can be established from these findings and identify their limitations."
+        answer_hint = "an answer about the authorized diagnostics"
+
+    return (
+        f"Findings:\n{text}\n\nQuestion: {question}\n"
+        "Use only the validated findings above. This is read-only; do not call tools, execute code, "
+        "access additional APIs, or modify state.\n"
+        "Reply in this Slack thread using exactly these lines:\n"
+        "collab answer\n"
+        f"session: {request.session}\n"
+        f"correlation: {request.correlation_id}\n"
+        f"body:\n<{answer_hint}>"
+    )
 
 
 def _cap(value: int, ceiling: int) -> int:
@@ -542,7 +572,7 @@ class Collaboration:
         request = self._new_request(
             active, thread_ts, text, correlation_id=correlation_hash(session, "reply", f"{thread_ts}:{active.spent}")
         )
-        self._envelope(request, active, _findings_body(text))
+        self._envelope(request, active, _diagnostic_request_body(text, request))
         self._set_flag("awaiting_agent", True)
         if self._spent(session) >= active.budget:
             self._close(active, "budget exhausted", correlation=request.correlation_id)
@@ -590,7 +620,10 @@ class Collaboration:
             correlation = self._db.execute(
                 "SELECT correlation_id FROM collab_requests WHERE session = ? AND state = 'outstanding'", (row["session"],)
             ).fetchone()
-            self._db.execute("UPDATE collab_requests SET state = 'expired' WHERE session = ?", (row["session"],))
+            self._db.execute(
+                "UPDATE collab_requests SET state = 'expired' WHERE session = ? AND state = 'outstanding'",
+                (row["session"],),
+            )
             self._close(active, "expired", correlation=None if correlation is None else correlation[0])
             expired.append(row["session"])
         return expired
