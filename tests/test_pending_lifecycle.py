@@ -127,6 +127,37 @@ class PendingLifecycleTests(unittest.TestCase):
             ).fetchone()
         self.assertIsNotNone(answered)
 
+    def test_executor_result_cannot_rewrite_a_request_closed_during_execution(self):
+        request = self.start()
+        self.assertIsNotNone(self.state.claim_pending(request.session))
+        terminated = Incoming(
+            "TTEST:C1:1796589472.000001",
+            request.root_ts,
+            "<@UBRIDGE> collab terminate",
+            "owner",
+            "wake",
+            False,
+            "event",
+        )
+        with self.state.collaboration(enabled=True) as collab:
+            self.assertTrue(collab.terminate(terminated))
+
+        self.assertIsNone(self.state.answer_pending(request.session, "Lens trace ID result, span count 7."))
+        with self.state._transaction() as db:
+            saved = db.execute(
+                "SELECT state, answer_ts FROM collab_requests WHERE session = ? AND correlation_id = ?",
+                (request.session, request.correlation_id),
+            ).fetchone()
+            terminal = db.execute(
+                "SELECT correlation_id, outcome FROM collab_terminal WHERE session = ?", (request.session,)
+            ).fetchone()
+            exchanges = db.execute("SELECT COUNT(*) FROM collab_exchanges WHERE session = ?", (request.session,)).fetchone()[
+                0
+            ]
+        self.assertEqual(tuple(saved), ("closed", None))
+        self.assertEqual(tuple(terminal), (None, "terminated by owner"))
+        self.assertEqual(exchanges, 0)
+
     def _successful_diagnostic_waiting_for_followup_expiration(self):
         self.start()
         self.bridge()._answer_pending()

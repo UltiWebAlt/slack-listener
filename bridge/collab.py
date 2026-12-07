@@ -540,9 +540,14 @@ class Collaboration:
                 self._db.execute("ROLLBACK")
                 return None
             self._record_reply_locked(session, row["reply_ts"], reply, correlation=row["correlation"])
+            accepted = self._db.execute(
+                "SELECT 1 FROM collab_requests WHERE session = ? AND correlation_id = ? "
+                "AND state = 'answered' AND answer_ts = ?",
+                (session, row["correlation"], row["reply_ts"]),
+            ).fetchone()
             self._db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
             self._db.execute("COMMIT")
-            return row["reply_ts"], row["question"]
+            return (row["reply_ts"], row["question"]) if accepted else None
         except Exception:
             self._db.execute("ROLLBACK")
             raise
@@ -569,10 +574,6 @@ class Collaboration:
             self._db.execute("DELETE FROM collab_pending WHERE session = ?", (session,))
 
     def _record_reply_locked(self, session: int, thread_ts: str, text: str, *, correlation: str) -> Request | None:
-        self._db.execute(
-            "UPDATE collab_requests SET answer_ts = ?, state = 'answered' WHERE session = ? AND correlation_id = ?",
-            (thread_ts, session, correlation),
-        )
         row = self._db.execute(
             "SELECT s.root_ts, s.deadline, s.exchange_budget, s.exchange_seconds, s.execution_version "
             "FROM collab_sessions s WHERE s.session = ?",
@@ -582,6 +583,13 @@ class Collaboration:
             return None
         active = self._active(row["root_ts"])
         if active is None:
+            return None
+        updated = self._db.execute(
+            "UPDATE collab_requests SET answer_ts = ?, state = 'answered' "
+            "WHERE session = ? AND correlation_id = ? AND state = 'outstanding'",
+            (thread_ts, session, correlation),
+        )
+        if updated.rowcount != 1:
             return None
         if active.spent > active.budget:
             self._close(active, "budget exhausted", correlation=correlation)

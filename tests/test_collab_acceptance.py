@@ -101,6 +101,14 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         self.reads = FixtureReads()
         self.sessions = FixtureSessionFactory()
         self.executor = DiagnosticExecutor(self.sessions, self.reads)
+        self.executor_calls = []
+        run = self.executor.run
+
+        def record_run(*args, **kwargs):
+            self.executor_calls.append((args, kwargs))
+            return run(*args, **kwargs)
+
+        self.executor.run = record_run
         self.history = FixtureHistory()
         self.slack = FixtureSlack()
         self.bridge = Bridge(
@@ -156,6 +164,26 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             )
         )
 
+    def deliver_chatgpt_event(self, ts, envelope, body, *, thread_ts="1796589471.000001"):
+        self.bridge.handle(
+            {
+                "team_id": self.config.workspace_id,
+                "api_app_id": "ABRIDGE",
+                "event_id": f"Ev{ts}",
+                "event": {
+                    "type": "message",
+                    "subtype": "bot_message",
+                    "channel": self.config.channel_id,
+                    "ts": ts,
+                    "thread_ts": thread_ts,
+                    "text": response_text(envelope["session"], envelope["correlation"], "answer", body),
+                    "user": self.config.chatgpt_user_id,
+                    "app_id": self.config.chatgpt_app_id,
+                    "bot_id": "BCHATGPT",
+                },
+            }
+        )
+
     def exchange_count(self):
         with self.state._transaction() as db:
             return db.execute("SELECT COUNT(*) FROM collab_exchanges").fetchone()[0]
@@ -164,12 +192,27 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
         task = f"collab start Lens trace {trace_id}"
         self.bridge.handle(self.owner_event("EvStart", "1796589471.000001", task))
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "open")
+            self.assertEqual(
+                db.execute("SELECT state FROM collab_requests WHERE session = 1 ORDER BY rowid DESC LIMIT 1").fetchone()[0],
+                "outstanding",
+            )
+            self.assertEqual(db.execute("SELECT state FROM collab_pending WHERE session = 1").fetchone()[0], "queued")
         self.bridge._cycle()
 
         first = self.outbound_envelope(0)
         self.assertEqual(first["session"], 1)
         self.assertEqual(self.sessions.created, [(1, "fixture-opencode-1")])
         self.assertEqual(self.reads.calls[0][:2], ("lens_span_count", trace_id))
+        self.assertEqual(len(self.executor_calls), 1)
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "open")
+            self.assertEqual(
+                db.execute("SELECT state FROM collab_requests WHERE session = 1 ORDER BY rowid DESC LIMIT 1").fetchone()[0],
+                "outstanding",
+            )
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
         self.assertTrue(first["body"].startswith(f"Findings:\nLens trace ID {trace_id}, span count 7."))
         self.assertEqual(first["scope"], ["Lens read-only diagnostics"])
         self.assertIs(first["read_only"], True)
@@ -184,7 +227,8 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             * 4
         )
         self.assertGreater(len(answer), 128)
-        self.chatgpt_reply("1796589472.000001", first, "answer", answer)
+        self.deliver_chatgpt_event("1796589472.000001", first, answer)
+        self.deliver_chatgpt_event("1796589472.000001", first, answer)
         self.bridge._cycle()
 
         with self.state._transaction() as db:
@@ -206,6 +250,7 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             self.assertEqual(tuple(terminal), (first["correlation"], "diagnostic collaboration completed"))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
         self.assertEqual(len(self.reads.calls), 1)
+        self.assertEqual(len(self.executor_calls), 1)
         self.assertEqual(len(self.sessions.created), 1)
         self.assertEqual(self.state.pending_sessions(), [])
         terminal_message = json.loads(self.slack.posts[-1][2].splitlines()[1])
@@ -285,12 +330,20 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
         self.bridge.handle(self.owner_event("EvModels", "1796589500.000001", task))
         with self.state._transaction() as db:
             self.assertEqual(db.execute("SELECT prompt FROM collab_pending WHERE session = 1").fetchone()[0], task)
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "open")
+            self.assertEqual(db.execute("SELECT state FROM collab_requests WHERE session = 1").fetchone()[0], "outstanding")
+            self.assertEqual(db.execute("SELECT state FROM collab_pending WHERE session = 1").fetchone()[0], "queued")
         self.bridge._cycle()
 
         envelope = self.outbound_envelope(0, "1796589500.000001")
         self.assertEqual(envelope["scope"], ["LiteLLM read-only diagnostics"])
         self.assertIs(envelope["read_only"], True)
         self.assertEqual(self.reads.calls[0][0], "litellm_model_count")
+        self.assertEqual(len(self.executor_calls), 1)
+        with self.state._transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "open")
+            self.assertEqual(db.execute("SELECT state FROM collab_requests WHERE session = 1").fetchone()[0], "outstanding")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
         self.assertIn("Findings:\nLiteLLM visible model count 3.", envelope["body"])
         self.assertIn("Confirm the reported LiteLLM visible model count of 3.", envelope["body"])
         self.assertIn("configuration, or successful inference", envelope["body"])
@@ -305,7 +358,7 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             "it does not prove provider credentials, model configuration, or successful inference. "
             "The quoted text `collab start LiteLLM models` is an example and not a request to run another check."
         )
-        self.chatgpt_reply("1796589501.000001", envelope, "answer", answer, thread_ts="1796589500.000001")
+        self.deliver_chatgpt_event("1796589501.000001", envelope, answer, thread_ts="1796589500.000001")
         self.bridge._cycle()
         with self.state._transaction() as db:
             self.assertEqual(db.execute("SELECT state FROM collab_sessions WHERE session = 1").fetchone()[0], "closed")
@@ -317,6 +370,7 @@ class CollaborationTransportAcceptanceTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM collab_pending WHERE session = 1").fetchone()[0], 0)
         self.assertEqual([call[0] for call in self.reads.calls], ["litellm_model_count"])
         self.assertEqual(len(self.sessions.created), 1)
+        self.assertEqual(len(self.executor_calls), 1)
 
 
 if __name__ == "__main__":
