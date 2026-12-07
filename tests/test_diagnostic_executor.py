@@ -1,10 +1,11 @@
 import json
+import os
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from app import build_bridge
 from bridge.diagnostic_executor import DiagnosticDenied, DiagnosticExecutor
@@ -111,3 +112,25 @@ class OpenCodeSessionProvisionTests(unittest.TestCase):
         self.assertTrue(CFG.collab_enabled)
         self.assertIsNone(bridge._collaboration_executor)
         self.assertIsNotNone(bridge._poller)
+
+    def test_production_builder_wires_only_restricted_executor_when_enabled(self):
+        app = Mock()
+        app.client.auth_test.return_value = {"team_id": CFG.workspace_id, "user_id": "UBRIDGE", "bot_id": "BBRIDGE"}
+        settings = {
+            "BRIDGE_RESTRICTED_DIAGNOSTICS": "1",
+            "BRIDGE_LENS_READ_TOKEN": "lens-test",
+            "BRIDGE_LITELLM_READ_TOKEN": "litellm-test",
+        }
+        with TemporaryDirectory() as directory, patch.dict(os.environ, settings):
+            bridge = build_bridge(app, replace(CFG, state_path=Path(directory) / "bridge.sqlite3"))
+        self.assertIsInstance(bridge._collaboration_executor, DiagnosticExecutor)
+
+    def test_production_builder_rejects_missing_credentials(self):
+        app = Mock()
+        app.client.auth_test.return_value = {"team_id": CFG.workspace_id, "user_id": "UBRIDGE", "bot_id": "BBRIDGE"}
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"BRIDGE_RESTRICTED_DIAGNOSTICS": "1"}, clear=True),
+            self.assertRaisesRegex(ValueError, "require both"),
+        ):
+            build_bridge(app, replace(CFG, state_path=Path(directory) / "bridge.sqlite3"))

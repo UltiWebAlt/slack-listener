@@ -8,6 +8,8 @@ from typing import Any
 
 from bridge.config import BridgeConfig, load_config
 from bridge.control import serve_control
+from bridge.diagnostic_executor import DiagnosticExecutor
+from bridge.diagnostic_reads import DiagnosticReads
 from bridge.discovery import discover
 from bridge.history import HistoryPoller, WebApiHistory
 from bridge.resilient import ResilientClient
@@ -21,9 +23,20 @@ def build_bridge(
     identity = app.client.auth_test()
     if identity["team_id"] != config.workspace_id:
         raise ValueError("Slack authentication returned a different workspace")
+    client = ResilientClient(config.service_file, config.session_id, discover=discover)
+    if collaboration_executor is None and os.environ.get("BRIDGE_RESTRICTED_DIAGNOSTICS") == "1":
+        lens_token = os.environ.get("BRIDGE_LENS_READ_TOKEN")
+        litellm_token = os.environ.get("BRIDGE_LITELLM_READ_TOKEN")
+        if not lens_token or not litellm_token:
+            raise ValueError("Restricted diagnostics require both diagnostic credentials")
+        reads = DiagnosticReads(lens_token, litellm_token)
+        directory = Path(__file__).resolve().parent
+        collaboration_executor = DiagnosticExecutor(
+            lambda session: client.create_diagnostic_session(session, directory), reads
+        )
     return Bridge(
         state=State(config.state_path, config.max_bot_turns, channel_id=config.channel_id),
-        client=ResilientClient(config.service_file, config.session_id, discover=discover),
+        client=client,
         config=config,
         self_user_id=identity["user_id"],
         self_bot_id=identity["bot_id"],
