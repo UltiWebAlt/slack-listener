@@ -3,6 +3,7 @@ import os
 import re
 from collections.abc import Callable
 from contextlib import suppress
+from hashlib import sha256
 from threading import Event, Lock, Thread
 from typing import Any, Protocol
 
@@ -41,6 +42,24 @@ def _escape_slack_markup(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+SLACK_MESSAGE_CHARS = 3900
+
+
+def split_slack_text(text: str, limit: int = SLACK_MESSAGE_CHARS) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        cut = cut + 1 if cut > 0 else limit
+        parts.append(remaining[:cut])
+        remaining = remaining[cut:]
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
 def slack_post_reply(client: Any) -> PostReply:
     def post(channel: str, thread_ts: str, text: str) -> None:
         client.chat_postMessage(
@@ -67,6 +86,7 @@ class Bridge:
         post_reply: PostReply,
         poller: HistoryPoller | None = None,
         collaboration_executor: RestrictedCollaborationExecutor | None = None,
+        post_forward: Callable[[str, str], str] | None = None,
     ):
         self._state = state
         self._client = client
@@ -74,6 +94,8 @@ class Bridge:
         self._self_user_id = self_user_id
         self._self_bot_id = self_bot_id
         self._post_reply = post_reply
+        self._post_forward = post_forward
+        self._forward_lock = Lock()
         self._poller = poller
         self._collaboration_executor = collaboration_executor
         self._diagnostics_enabled = config.collab_enabled and collaboration_executor is not None
@@ -95,6 +117,8 @@ class Bridge:
     def _ingest(self, classify_message: Callable[[], Incoming | None]) -> None:
         event = classify_message()
         if event is None:
+            return
+        if event.in_thread and self._reply_in_linked_thread(event):
             return
         with self._lock:
             if event.actor == "chatgpt":
@@ -153,6 +177,77 @@ class Bridge:
                 logger.info("collaboration session %s started for %s", request.session, event.root_ts)
                 self._wake()
         return True
+
+    def _post_relay_answer(self, root: str, reply: str | None) -> None:
+        text = _escape_slack_markup(reply) if reply else "OpenCode did not return a reply."
+        for part in split_slack_text(text):
+            self._post(root, part)
+
+    def _reply_in_linked_thread(self, event: Incoming) -> bool:
+        if self._post_forward is None:
+            return False
+        session_id = self._state.linked_session(event.root_ts)
+        if session_id is None:
+            return False
+        target = event.root_ts
+        if event.actor != "owner" or event.source != "event" or not self._state.claim_relay(event.key):
+            return True
+        operation = sha256(event.key.encode()).hexdigest()
+        metadata = {**self._metadata(target), "slack_reply_relay": True}
+        try:
+            with self._run_lock:
+                reply = self._client.reply(session_id, event.text, operation, metadata)
+        except Exception:
+            logger.exception("Slack reply relay failed for session %s", session_id)
+            self._post(target, "The bridge could not reach OpenCode for this reply.")
+            return True
+        self._post_relay_answer(target, reply or self._claim_transcript(session_id, operation))
+        return True
+
+    def _reply(self, session_id: str, event: Incoming, operation: str) -> str | None:
+        metadata = {**self._metadata(event.root_ts), "slack_reply_relay": True}
+        with self._run_lock:
+            return self._client.reply(session_id, event.text, operation, metadata)
+
+    def forward(self, session_id: str, message_id: str, text: str, title: str | None = None) -> str | None:
+        if self._post_forward is None or session_id == self._config.session_id:
+            return None
+        with self._forward_lock:
+            existing = self._state.forwarded_thread(session_id, message_id)
+            if existing is not None:
+                return existing
+            root = self._state.session_thread(session_id)
+            escaped = _escape_slack_markup(text)
+            if root is not None:
+                self._post_reply(self._config.channel_id, root, escaped)
+            else:
+                label = " ".join((title or "").split())[:120] or "Untitled session"
+                head, *overflow = split_slack_text(f"OpenCode: {label} [{session_id[-8:]}]\n\n{escaped}")
+                root = self._post_forward(self._config.channel_id, head)
+                for part in overflow:
+                    self._post_reply(self._config.channel_id, root, part)
+            self._state.link_session(session_id, root, message_id)
+            return root
+
+    def _claim_transcript(self, session_id: str, operation: str) -> str | None:
+        try:
+            messages = self._client.context(session_id)
+        except Exception:
+            logger.exception("Could not read the transcript for session %s", session_id)
+            return None
+        if not messages or messages[-1].get("type") != "idle" or messages[-1].get("outcome") != "succeeded":
+            return None
+        for message in reversed(messages[:-1]):
+            if message.get("type") in {"idle", "user", "synthetic"}:
+                return None
+            content = message.get("content")
+            if message.get("type") != "assistant" or not isinstance(content, list):
+                continue
+            text = "".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
+            if text.strip() and self._state.claim_relay(f"{operation}:{message.get('id')}"):
+                return text
+            return None
+        return None
 
     def continue_thread(self, root_ts: str | None) -> Decision:
         with self._lock:
@@ -308,14 +403,16 @@ class Bridge:
             self._state.posted(key)
             logger.info("posted collaboration message %s to thread %s", key, thread_ts)
 
-    def _dispatch(self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool) -> None:
+    def _dispatch(
+        self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool, channel: str | None = None
+    ) -> None:
         if decision.kind == "ignore":
             return
         if decision.kind == "queue":
-            self._queue(decision, text)
+            self._queue(decision, text, channel)
             return
         if decision.kind == "run":
-            self._run(decision, text, fallback_root)
+            self._run(decision, text, fallback_root, channel)
             return
         if not announce:
             return

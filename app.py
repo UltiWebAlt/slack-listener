@@ -2,6 +2,8 @@ import faulthandler
 import logging
 import os
 import signal
+import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,22 @@ from bridge.history import HistoryPoller, WebApiHistory
 from bridge.resilient import ResilientClient
 from bridge.service import Bridge, RestrictedCollaborationExecutor, create_app, slack_post_reply
 from bridge.state import State
+
+
+def thread_forward(client: Any) -> Callable[[str, str], str]:
+    def post(channel: str, text: str) -> str:
+        result = client.chat_postMessage(
+            channel=channel,
+            text=text,
+            mrkdwn=False,
+            unfurl_links=False,
+            unfurl_media=False,
+        )
+        if not result.get("ok") or result.get("channel") != channel or not isinstance(result.get("ts"), str):
+            raise ValueError("Slack did not confirm the forwarded post")
+        return result["ts"]
+
+    return post
 
 
 def build_bridge(
@@ -34,6 +52,7 @@ def build_bridge(
         collaboration_executor = DiagnosticExecutor(
             lambda session: client.create_diagnostic_session(session, directory), reads
         )
+
     return Bridge(
         state=State(config.state_path, config.max_bot_turns, channel_id=config.channel_id),
         client=client,
@@ -43,6 +62,7 @@ def build_bridge(
         post_reply=slack_post_reply(app.client),
         poller=HistoryPoller(WebApiHistory(app.client)),
         collaboration_executor=collaboration_executor,
+        post_forward=thread_forward(app.client) if config.thread_relay else None,
     )
 
 

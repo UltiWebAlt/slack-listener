@@ -231,6 +231,52 @@ class State:
             row = db.execute("SELECT 1 FROM metadata WHERE key = ?", (f"session_root:{root_ts}",)).fetchone()
             return row is not None
 
+    def link_session(self, session_id: str, root_ts: str, message_id: str) -> None:
+        if not root_ts or not session_id.startswith("ses_") or not message_id.startswith("msg_"):
+            raise ValueError("invalid session link")
+        with self._transaction() as db:
+            root = db.execute("SELECT value FROM metadata WHERE key = ?", (f"slack_session:{session_id}",)).fetchone()
+            owner = db.execute("SELECT value FROM metadata WHERE key = ?", (f"slack_link:{root_ts}",)).fetchone()
+            if (root and root[0] != root_ts) or (owner and self._linked_owner(owner[0]) != session_id):
+                raise ValueError("Slack thread binding cannot be changed")
+            db.executemany(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, ?)",
+                (
+                    (f"slack_link:{root_ts}", json.dumps([session_id, message_id])),
+                    (f"slack_session:{session_id}", root_ts),
+                    (f"slack_forward:{session_id}:{message_id}", root_ts),
+                ),
+            )
+
+    def session_thread(self, session_id: str) -> str | None:
+        return self._relay_value(f"slack_session:{session_id}")
+
+    def forwarded_thread(self, session_id: str, message_id: str) -> str | None:
+        return self._relay_value(f"slack_forward:{session_id}:{message_id}")
+
+    def _relay_value(self, key: str) -> str | None:
+        with self._transaction() as db:
+            row = db.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def claim_relay(self, event_key: str) -> bool:
+        with self._transaction() as db:
+            return db.execute("INSERT OR IGNORE INTO claims (event_key) VALUES (?)", (event_key,)).rowcount == 1
+
+    def linked_session(self, root_ts: str) -> str | None:
+        value = self._relay_value(f"slack_link:{root_ts}")
+        return self._linked_owner(value) if value else None
+
+    @staticmethod
+    def _linked_owner(value: str) -> str | None:
+        try:
+            session_id, message_id = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(session_id, str) and session_id.startswith("ses_") and isinstance(message_id, (str, type(None))):
+            return session_id if message_id is None or message_id.startswith("msg_") else None
+        return None
+
     def mark_threaded_session(self, root_ts: str) -> None:
         with self._transaction() as db:
             self._mark(db, root_ts)

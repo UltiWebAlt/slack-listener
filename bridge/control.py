@@ -7,6 +7,7 @@ import stat
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,13 +16,23 @@ from bridge.state import Decision
 
 logger = logging.getLogger(__name__)
 
-MAX_REQUEST_BYTES = 4096
+MAX_REQUEST_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 8192
 MAX_CHOICES = 100
 READ_TIMEOUT_SECONDS = 2.0
 WRITE_TIMEOUT_SECONDS = 2.0
 THREAD_TS = re.compile(r"[0-9]{1,20}\.[0-9]{1,20}")
+SESSION_ID = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
+MESSAGE_ID = re.compile(r"msg_[A-Za-z0-9_-]{1,128}")
 ERROR_RESPONSE = {"kind": "error", "root_ts": None, "choices": []}
+
+
+@dataclass(frozen=True)
+class Forward:
+    session_id: str
+    message_id: str
+    text: str
+    title: str | None = None
 
 
 class ControlError(ValueError):
@@ -70,7 +81,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def _read_request(connection: socket.socket) -> str | None:
+def _read_request(connection: socket.socket) -> tuple[str | None, Forward | None]:
     chunks = []
     total = 0
     while True:
@@ -88,14 +99,31 @@ def _read_request(connection: socket.socket) -> str | None:
         payload = json.loads(text, object_pairs_hook=_unique_object)
     except (UnicodeDecodeError, ValueError):
         raise ControlError("invalid request") from None
-    if not isinstance(payload, dict) or set(payload) != {"thread_ts"}:
+    if not isinstance(payload, dict):
         raise ControlError("invalid request")
-    thread_ts = payload["thread_ts"]
-    if thread_ts is None:
-        return None
-    if not isinstance(thread_ts, str) or THREAD_TS.fullmatch(thread_ts) is None:
-        raise ControlError("invalid thread_ts")
-    return thread_ts
+    keys = set(payload)
+    if keys == {"thread_ts"}:
+        thread_ts = payload["thread_ts"]
+        if thread_ts is None:
+            return None, None
+        if not isinstance(thread_ts, str) or THREAD_TS.fullmatch(thread_ts) is None:
+            raise ControlError("invalid thread_ts")
+        return thread_ts, None
+    if keys in ({"text", "session_id", "message_id"}, {"text", "session_id", "message_id", "title"}):
+        text, session_id, message_id = payload["text"], payload["session_id"], payload["message_id"]
+        title = payload.get("title")
+        if title is not None and (
+            not isinstance(title, str) or not title.strip() or len(title) > 500 or any(c in title for c in "\r\n")
+        ):
+            raise ControlError("invalid title")
+        if not isinstance(text, str) or not 1500 < len(text) <= 39000:
+            raise ControlError("invalid forwarded text")
+        if not isinstance(session_id, str) or SESSION_ID.fullmatch(session_id) is None:
+            raise ControlError("invalid session_id")
+        if not isinstance(message_id, str) or MESSAGE_ID.fullmatch(message_id) is None:
+            raise ControlError("invalid message_id")
+        return None, Forward(session_id, message_id, text, title)
+    raise ControlError("invalid request")
 
 
 def _valid_thread_ts(value: object) -> bool:
@@ -131,8 +159,14 @@ def _encode(response: dict[str, Any]) -> bytes:
 def _handle(connection: socket.socket, bridge: Bridge) -> None:
     try:
         connection.settimeout(READ_TIMEOUT_SECONDS)
-        thread_ts = _read_request(connection)
-        response = _response_for(bridge.continue_thread(thread_ts))
+        thread_ts, link = _read_request(connection)
+        if link is not None:
+            root = bridge.forward(link.session_id, link.message_id, link.text, link.title)
+            if root is not None:
+                logger.info("forwarded a long reply to thread %s", root)
+            response = {"ok": root is not None, "root_ts": root, "kind": "forwarded"}
+        else:
+            response = _response_for(bridge.continue_thread(thread_ts))
     except ControlError:
         response = ERROR_RESPONSE
     except Exception:  # noqa: BLE001

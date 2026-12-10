@@ -79,3 +79,9 @@ class ResilientClient:
 
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
         return self._attempt(lambda client: client.run(text, operation_id, metadata))
+
+    def reply(self, session_id: str, text: str, operation_id: str, metadata: dict) -> str | None:
+        return self._attempt(lambda client: client.reply(session_id, text, operation_id, metadata))
+
+    def context(self, session_id: str) -> list[dict]:
+        return self._attempt(lambda client: client.context(session_id))

@@ -27,6 +27,7 @@ _FAILED = frozenset({"session.execution.failed", "session.execution.interrupted"
 _TEXT = "session.text.ended"
 _TEXT_STARTED = "session.text.started"
 _ATTEMPT = "bridge_attempt"
+_SESSION_ID = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
 _CORRELATED = frozenset({_DELIVERED, _ENQUEUED, _STARTED, _SUCCEEDED, _TEXT, _TEXT_STARTED, *_FAILED})
 
 
@@ -316,13 +317,17 @@ class OpenCodeClient:
         finally:
             connection.close()
 
-    def _submit(self, text: str, inbox_id: str, metadata: dict, deadline: float, *, resume: bool) -> None:
+    def _submit(self, session_id: str, text: str, inbox_id: str, metadata: dict, deadline: float, *, resume: bool) -> None:
+        path = f"{self._sessions}/{quote(session_id, safe='')}/synthetic"
         body = {"id": inbox_id, "text": text, "metadata": metadata, "delivery": "queue", "resume": resume}
-        with self._request("POST", self._synthetic, deadline, body):
+        with self._request("POST", path, deadline, body):
             pass
 
     @contextmanager
-    def _stream(self, deadline: float, resume: bool | None = None) -> Iterator[Iterator[tuple[str, dict]]]:
+    def _stream(
+        self, deadline: float, resume: bool | None = None, *, session_id: str | None = None
+    ) -> Iterator[Iterator[tuple[str, dict]]]:
+        target = self._session if session_id is None else session_id
         path = self._events
         if resume is not None:
             path = f"{path}?{'resume=true' if resume else 'resume=false'}"
@@ -334,7 +339,7 @@ class OpenCodeClient:
                     kind = event["type"]
                     durable, data = event.get("durable"), event.get("data")
                     relevant = kind in _CORRELATED
-                    if not relevant and (not isinstance(durable, dict) or durable.get("aggregateID") != self._session):
+                    if not relevant and (not isinstance(durable, dict) or durable.get("aggregateID") != target):
                         continue
                     if not isinstance(durable, dict):
                         raise OpenCodeError("Missing OpenCode durable sequence")
@@ -343,7 +348,7 @@ class OpenCodeClient:
                         not isinstance(aggregate, str) or not isinstance(data, dict) or data.get("sessionID") != aggregate
                     ):
                         raise OpenCodeError("Invalid OpenCode durable event")
-                    if aggregate != self._session:
+                    if aggregate != target:
                         continue
                     if type(seq) is not int or seq <= previous:
                         raise OpenCodeError("Invalid OpenCode durable sequence")
@@ -403,7 +408,7 @@ class OpenCodeClient:
         return None
 
     def queue(self, text: str, operation_id: str, metadata: dict) -> None:
-        self._submit(text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
+        self._submit(self._session, text, f"msg_{operation_id}", metadata, monotonic() + _TIMEOUT, resume=False)
 
     def create_diagnostic_session(self, collaboration_id: int, directory: Path) -> str:
         if type(collaboration_id) is not int or collaboration_id < 1 or not directory.is_absolute():
@@ -414,41 +419,71 @@ class OpenCodeClient:
             "location": location,
             "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
         }
+        return self._create_session(body, location, "Invalid diagnostic session response")
+
+    def _create_session(self, body: dict, location: dict, error: str = "Invalid session response") -> str:
         data = bytearray()
         deadline = monotonic() + _TIMEOUT
         with self._request("POST", self._sessions, deadline, body, read_body=True) as chunks:
             for chunk in chunks:
                 _remaining(deadline)
                 if len(data) + len(chunk) > _SESSION_RESPONSE_LIMIT:
-                    raise OpenCodeError("Invalid diagnostic session response")
+                    raise OpenCodeError(error)
                 data.extend(chunk)
         try:
             session = json.loads(data)["data"]
             session_id = session["id"]
             if (
-                re.fullmatch(r"ses_[A-Za-z0-9_-]{1,128}", session_id) is None
+                _SESSION_ID.fullmatch(session_id) is None
                 or session_id == self._session
                 or session.get("parentID") is not None
                 or session.get("location") != location
             ):
                 raise ValueError
         except (ValueError, KeyError, TypeError, RecursionError):
-            raise OpenCodeError("Invalid diagnostic session response") from None
+            raise OpenCodeError(error) from None
         return session_id
 
+    def _read_json(self, path: str, error: str) -> object:
+        data = bytearray()
+        deadline = monotonic() + _TIMEOUT
+        with self._request("GET", path, deadline, read_body=True) as chunks:
+            for chunk in chunks:
+                _remaining(deadline)
+                if len(data) + len(chunk) > _SESSION_RESPONSE_LIMIT:
+                    raise OpenCodeError(error)
+                data.extend(chunk)
+        try:
+            return json.loads(data)["data"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            raise OpenCodeError(error) from None
+
     def check_session(self, deadline: float) -> None:
-        path = f"/api/session/{quote(self._session, safe='')}"
-        with self._request("GET", path, deadline):
+        with self._request("GET", f"/api/session/{quote(self._session, safe='')}", deadline):
             pass
 
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
+        return self.reply(self._session, text, operation_id, metadata)
+
+    def reply(self, session_id: str, text: str, operation_id: str, metadata: dict) -> str | None:
+        if session_id != self._session and _SESSION_ID.fullmatch(session_id) is None:
+            return None
         inbox_id = f"msg_{operation_id}"
         attempt = uuid4().hex
         deadline = monotonic() + (_TIMEOUT if self._run_timeout is None else self._run_timeout)
         try:
-            with self._stream(deadline, resume=True) as events:
-                self._submit(text, inbox_id, {**metadata, _ATTEMPT: attempt}, deadline, resume=True)
+            with self._stream(deadline, resume=True, session_id=session_id) as events:
+                self._submit(session_id, text, inbox_id, {**metadata, _ATTEMPT: attempt}, deadline, resume=True)
                 return self._correlate(events, inbox_id, attempt)
         except (OpenCodeError, ValueError, TypeError):
             logger.warning("OpenCode run failed for %s", inbox_id, exc_info=True)
         return None
+
+    def context(self, session_id: str) -> list[dict]:
+        if _SESSION_ID.fullmatch(session_id) is None:
+            raise OpenCodeError("Invalid OpenCode session ID")
+        path = f"{self._sessions}/{quote(session_id, safe='')}/context"
+        messages = self._read_json(path, "Invalid session context response")
+        if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
+            raise OpenCodeError("Invalid session context response")
+        return messages
