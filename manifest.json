@@ -8,29 +8,98 @@
       "messages_tab_enabled": true,
       "messages_tab_read_only_enabled": false
     },
+    "agent_view": {
+      "agent_description": "Communicate with other agents"
+    },
     "bot_user": {
       "display_name": "OpenCode Integration",
       "always_online": true
     }
   },
   "oauth_config": {
+    "redirect_urls": [
+      "http://localhost:3118/callback"
+    ],
     "scopes": {
       "bot": [
         "chat:write",
-        "channels:history"
+        "channels:read",
+        "channels:history",
+        "users:read",
+        "reactions:read",
+        "reactions:write",
+        "app_mentions:read",
+        "assistant:write",
+        "incoming-webhook",
+        "im:history"
+      ],
+      "user": [
+        "canvases:read",
+        "canvases:write",
+        "channels:history",
+        "channels:read",
+        "channels:write",
+        "chat:write",
+        "emoji:read",
+        "files:read",
+        "files:write",
+        "groups:history",
+        "groups:read",
+        "groups:write",
+        "im:history",
+        "im:read",
+        "im:write",
+        "lists:read",
+        "lists:write",
+        "mpim:history",
+        "mpim:read",
+        "mpim:write",
+        "reactions:read",
+        "reactions:write",
+        "search:read.files",
+        "search:read.im",
+        "search:read.mpim",
+        "search:read.private",
+        "search:read.public",
+        "search:read.users",
+        "users:read",
+        "users:read.email"
+      ],
+      "user_optional": [
+        "canvases:read",
+        "canvases:write",
+        "chat:write",
+        "files:read",
+        "files:write",
+        "groups:history",
+        "im:history",
+        "lists:read",
+        "lists:write",
+        "mpim:history",
+        "search:read.files",
+        "search:read.im",
+        "search:read.mpim",
+        "search:read.private"
       ]
     }
   },
   "settings": {
     "socket_mode_enabled": true,
     "org_deploy_enabled": true,
+    "interactivity": {
+      "is_enabled": true
+    },
     "event_subscriptions": {
       "bot_events": [
-        "message.channels"
+        "message.channels",
+        "app_mention",
+        "reaction_added",
+        "reaction_removed",
+        "message.im"
       ]
     },
     "token_rotation_enabled": false,
     "app_level_token_rotation_enabled": false,
-    "is_mcp_enabled": false
+    "is_mcp_enabled": true
   }
 }
