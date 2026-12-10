@@ -278,7 +278,7 @@ class Bridge:
             try:
                 self._cycle()
             except Exception:
-                logger.warning("bridge cycle failed", exc_info=True)
+                logger.exception("bridge cycle failed")
 
     def _cycle(self) -> None:
         self._answer_pending()
@@ -403,16 +403,14 @@ class Bridge:
             self._state.posted(key)
             logger.info("posted collaboration message %s to thread %s", key, thread_ts)
 
-    def _dispatch(
-        self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool, channel: str | None = None
-    ) -> None:
+    def _dispatch(self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool) -> None:
         if decision.kind == "ignore":
             return
         if decision.kind == "queue":
-            self._queue(decision, text, channel)
+            self._queue(decision, text)
             return
         if decision.kind == "run":
-            self._run(decision, text, fallback_root, channel)
+            self._run(decision, text, fallback_root)
             return
         if not announce:
             return
@@ -427,14 +425,26 @@ class Bridge:
     def _queue(self, decision: Decision, text: str) -> None:
         if decision.operation_id is None:
             return
-        self._client.queue(text, decision.operation_id, self._metadata(decision.root_ts))
+        try:
+            self._client.queue(text, decision.operation_id, self._metadata(decision.root_ts))
+        except Exception:
+            logger.exception("queuing Slack text failed for thread %s", decision.root_ts)
+            if decision.root_ts is not None:
+                self._post(decision.root_ts, "The bridge could not queue this message to OpenCode.")
+            return
         logger.info("queued Slack text for thread %s", decision.root_ts)
 
     def _run(self, decision: Decision, text: str, fallback_root: str | None) -> None:
         if decision.operation_id is None:
             return
         thread_ts = decision.root_ts or fallback_root
-        reply = self._execute(text, decision.operation_id, self._metadata(decision.root_ts))
+        try:
+            reply = self._execute(text, decision.operation_id, self._metadata(decision.root_ts))
+        except Exception:
+            logger.exception("OpenCode run failed for thread %s", thread_ts)
+            if thread_ts is not None:
+                self._post(thread_ts, "The bridge lost contact with OpenCode while running this request.")
+            return
         if reply is None:
             logger.warning("OpenCode run produced no reply for thread %s", thread_ts)
             return
@@ -464,6 +474,7 @@ def _polled_shape(message: SlackMessage) -> dict:
     return {
         "type": message.type,
         "channel": message.channel,
+        "channel_type": "im" if message.channel.startswith("D") else "channel",
         "ts": message.ts,
         "thread_ts": message.thread_ts,
         "text": message.text,
@@ -499,4 +510,5 @@ def create_app(
 
     app.message()(listener)
     app.event("app_mention")(listener)
+    app.event("message")(listener)
     return app

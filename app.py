@@ -91,8 +91,33 @@ def _socket_mode_handler():
     return SocketModeHandler
 
 
+def _syslog_handler(logger: logging.Logger, *, path: str = "/dev/log") -> logging.Handler | None:
+    from logging.handlers import SysLogHandler
+
+    if not os.path.exists(path):
+        return None
+    try:
+        handler = SysLogHandler(address=path, facility=SysLogHandler.LOG_DAEMON)
+    except OSError:
+        return None
+    handler.setLevel(logging.ERROR)
+    handler.setFormatter(logging.Formatter("slack-bridge[%(process)d]: %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
+    return handler
+
+
+def _log_uncaught(exc_type: type[BaseException], exc: BaseException, traceback: Any) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc, traceback)
+        return
+    logging.getLogger("slack_bridge").error("uncaught exception", exc_info=(exc_type, exc, traceback))
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    _syslog_handler(logging.getLogger())
+    sys.excepthook = _log_uncaught
+    threading.excepthook = lambda args: _log_uncaught(args.exc_type, args.exc_value, args.exc_traceback)
     faulthandler.register(signal.SIGUSR1, all_threads=True)
     config = load_config(Path(os.environ.get("BRIDGE_CONFIG", "bridge.toml")))
     app, bridge = build_app(config)

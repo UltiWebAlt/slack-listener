@@ -32,6 +32,8 @@ INFO:slack_bolt.App:⚡️ Bolt app is running!
 
 The `verified OpenCode session` line appears only after the session check succeeds, so a missing session or an unreachable server fails startup instead of running half‑configured.
 
+Errors are also written to syslog with the `slack-bridge` tag, so they survive a journal gap. Read them with `journalctl --user -t slack-bridge` or `journalctl --user -t "slack-bridge[<pid>]"`.
+
 ## 3. End‑to‑end test
 
 1. In `#agents`, post a mention such as `@OpenCode end-to-end test — reply in this thread with "bridge test passed"`.

@@ -1,3 +1,5 @@
+import logging
+import socket
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -329,6 +331,98 @@ class BridgeTests(unittest.TestCase):
             local.result(timeout=5)
         self.assertEqual(client.max_active, 1)
         self.assertEqual(len(client.runs), 2)
+
+    def test_unexpected_run_error_is_logged_traced_and_reported_in_the_thread(self):
+        state = FakeState(Decision("run", "1.000001", True, operation_id="op-run"))
+        post = FakePost()
+        bridge = self.bridge(state, FakeClient(), post)
+
+        def explode(text, operation_id, metadata):
+            raise RuntimeError("socket closed")
+
+        bridge._execute = explode
+        with self.assertLogs("bridge.service", level="ERROR") as logs:
+            bridge._dispatch(state.decision, "continue", None, announce=False)
+        self.assertTrue(any("socket closed" in line for line in logs.output))
+        self.assertTrue(any("Traceback" in line for line in logs.output))
+        self.assertEqual(
+            post.calls, [("CTEST", "1.000001", "The bridge lost contact with OpenCode while running this request.")]
+        )
+
+    def test_unexpected_queue_error_is_logged_traced_and_reported_in_the_thread(self):
+        client = FakeClient()
+
+        def explode(text, operation_id, metadata):
+            raise RuntimeError("connection refused")
+
+        client.queue = explode
+        state = FakeState(Decision("queue", "1.000001", False, operation_id="op-queue"))
+        post = FakePost()
+        bridge = self.bridge(state, client, post)
+        with self.assertLogs("bridge.service", level="ERROR") as logs:
+            bridge.handle(owner_body("<@USELF> run", thread_ts="1.000001"))
+        self.assertTrue(any("connection refused" in line for line in logs.output))
+        self.assertEqual(post.calls, [("CTEST", "1.000001", "The bridge could not queue this message to OpenCode.")])
+
+
+class SyslogTests(unittest.TestCase):
+    def test_syslog_handler_attaches_error_only_stream(self):
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            destination = str(Path(directory) / "log")
+            receiver.bind(destination)
+            receiver.settimeout(2)
+            handler = self.handler(destination)
+            self.logger.error("boom while talking to opencode")
+            self.logger.info("routine chatter")
+            payload = receiver.recv(4096)
+        self.assertEqual(handler.level, logging.ERROR)
+        self.assertIn(b"boom while talking to opencode", payload)
+        self.assertNotIn(b"routine chatter", payload)
+
+    def test_syslog_handler_formats_syslog_lines(self):
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            destination = str(Path(directory) / "log")
+            receiver.bind(destination)
+            receiver.settimeout(2)
+            self.handler(destination)
+            self.logger.error("bridge cycle failed")
+            payload = receiver.recv(4096)
+        self.assertTrue(payload.startswith(b"<27>"))
+        self.assertIn(b"slack-bridge[", payload)
+        self.assertIn(b"ERROR test.syslog: bridge cycle failed", payload)
+
+    def test_uncaught_exceptions_reach_the_error_log(self):
+        from app import _log_uncaught
+
+        with self.assertLogs("slack_bridge", level="ERROR") as logs:
+            try:
+                raise RuntimeError("thread died")
+            except RuntimeError:
+                _log_uncaught(*sys.exc_info())
+        self.assertTrue(any("thread died" in line for line in logs.output))
+        self.assertTrue(any("Traceback" in line for line in logs.output))
+
+    def test_missing_syslog_socket_falls_back_to_no_handler(self):
+        from app import _syslog_handler
+
+        logger = logging.getLogger("test.syslog.broken")
+        self.assertIsNone(_syslog_handler(logger, path="/nonexistent/syslog.sock"))
+        self.assertEqual(logger.handlers, [])
+
+    logger = logging.getLogger("test.syslog")
+
+    def setUp(self):
+        self.logger.setLevel(logging.DEBUG)
+        self.logger.addHandler(logging.NullHandler())
+        self.addCleanup(self.logger.setLevel, logging.NOTSET)
+
+    def handler(self, destination):
+        from app import _syslog_handler
+
+        handler = _syslog_handler(self.logger, path=destination)
+        self.addCleanup(handler.close)
+        self.addCleanup(self.logger.removeHandler, handler)
+        return handler
 
 
 class FakeWebClient:
