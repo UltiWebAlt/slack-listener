@@ -84,6 +84,9 @@ def _diagnostic_request_body(text: str, request: "Request") -> str:
             "configuration, or successful inference."
         )
         answer_hint = "an answer about LiteLLM models"
+    elif text.startswith("LiteLLM coding-router, "):
+        question = "Compare the judge Sol rate and routing-path mix. Do not infer causation or answer quality."
+        answer_hint = "LiteLLM routing analysis"
     else:
         question = "Explain what can be established from these findings and identify their limitations."
         answer_hint = "an answer about the authorized diagnostics"

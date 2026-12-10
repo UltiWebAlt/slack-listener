@@ -29,7 +29,7 @@ def build_bridge(
         litellm_token = os.environ.get("BRIDGE_LITELLM_READ_TOKEN")
         if not lens_token or not litellm_token:
             raise ValueError("Restricted diagnostics require both diagnostic credentials")
-        reads = DiagnosticReads(lens_token, litellm_token)
+        reads = DiagnosticReads(lens_token, litellm_token, os.environ.get("BRIDGE_LITELLM_USAGE_TOKEN"))
         directory = Path(__file__).resolve().parent
         collaboration_executor = DiagnosticExecutor(
             lambda session: client.create_diagnostic_session(session, directory), reads

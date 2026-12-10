@@ -126,10 +126,13 @@ For an intentional termination, use `collab terminate` as the first line and kee
 
 The production bridge fails closed while no verified restricted executor is wired. An owner start receives a notice that restricted execution is unavailable, and the bridge creates no collaboration session or OpenCode run. With `collab_enabled = true`, ChatGPT replies stay on the collaboration path and ordinary bridge replies omit the automatic ChatGPT mention. The installed OpenCode API accepts session permission rules, but the bridge requires verified enforcement across built-in tools, plugins and subagents before wiring an executor. A restricted executor must create a standalone OpenCode session for each collaboration. The bridge persists a unique binding and serializes runs within that session.
 
-The deterministic executor accepts two task forms. Each must occupy one line.
+The deterministic executor accepts the following task forms. Each must occupy one line. Do not add a Slack mention; the bridge tags ChatGPT after the read succeeds.
 
 - `collab start Lens trace <32 lowercase hexadecimal characters>` reads the span count for one trace using `GET /v1/traces/{id}` on loopback port 4318. The report contains the requested ID and the validated count.
 - `collab start LiteLLM models` reads `GET /v1/models` on loopback port 4000 and reports the number of visible entries.
+- `collab start LiteLLM coding-router 2026-12-09T17:11Z 60m` compares the 60 minutes on either side of the given UTC cutover (1–120 minutes per side). It reads `GET /spend/logs/v2` on loopback port 4000 using a separate `BRIDGE_LITELLM_USAGE_TOKEN` restricted to that endpoint. The Slack request includes aggregates only and does not read Lens.
+
+Findings must be relayed verbatim up to the 1,500-character message limit. That limit fits one `LiteLLM models` finding, or one `coding-router` report with exact thresholds and configuration fingerprints. Longer findings are truncated.
 
 For a follow-up read, use the corresponding task without `collab start` as the answer body. The executor checks the operation against the original scope. Credentials are supplied explicitly by trusted host code, and response bodies are size-limited and reduced to validated counts. The executor creates an empty standalone OpenCode session for the binding and performs the reads in bridge code without submitting prompts or invoking OpenCode tools. SQLite holds the exact task, exchange history, and binding.
 
