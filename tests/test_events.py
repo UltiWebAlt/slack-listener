@@ -132,6 +132,25 @@ class EventTests(unittest.TestCase):
                         ),
                     )
 
+    def test_direct_messages_from_the_owner_are_accepted(self):
+        event = {"channel": "DTEST", "channel_type": "im"}
+        self.assertEqual(
+            self.classify(event),
+            Incoming("TTEST:DTEST:100.000001", "100.000001", "hello", "owner", "wake", False, "event", None),
+        )
+        mention = {"channel": "DTEST", "channel_type": "im", "text": "<@USELF> fix it"}
+        self.assertEqual(self.classify(mention).intent, "wake")
+
+    def test_direct_messages_from_anyone_else_are_ignored(self):
+        for changes in (
+            {"channel": "DTEST", "channel_type": "im", "user": "UREADER"},
+            {"channel": "DTEST", "channel_type": "im", "bot_id": "BOTHER"},
+            {"channel": "DTEST"},
+            {"channel": "DTEST", "channel_type": "im", "subtype": "bot_message"},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(self.classify(changes))
+
     def test_thread_routing(self):
         self.assertEqual(self.classify().root_ts, "100.000001")
         reply = self.classify({"thread_ts": "99.000002", "text": "continue"})

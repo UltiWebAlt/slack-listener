@@ -16,6 +16,7 @@ class Incoming:
     app_id: str | None = None
     user_id: str | None = None
     correlation: str | None = None
+    channel: str | None = None
 
     @property
     def key_ts(self) -> str:
@@ -56,6 +57,16 @@ def _nonblank(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _accepted_channel(event: dict, cfg: BridgeConfig) -> bool:
+    if event.get("channel") == cfg.channel_id:
+        return True
+    return _owner_direct_message(event, cfg)
+
+
+def _owner_direct_message(event: dict, cfg: BridgeConfig) -> bool:
+    return event.get("channel_type") == "im" and not event.get("bot_id") and event.get("user") == cfg.owner_user_id
+
+
 def _actor(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) -> Literal["owner", "chatgpt"] | None:
     if event.get("bot_id") == self_bot_id or event.get("user") == self_user_id:
         return None
@@ -74,7 +85,7 @@ def _actor(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str) 
 def _shape(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str, *, source: str) -> Incoming | None:
     channel = event.get("channel")
     ts = event.get("ts")
-    if channel != cfg.channel_id or not _nonblank(ts):
+    if not _nonblank(ts) or not _accepted_channel(event, cfg):
         return None
     if event.get("type") != "message":
         return None
@@ -95,7 +106,7 @@ def _shape(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str, 
 
     if actor == "owner" and text == "continue":
         intent = "continue"
-    elif self_user_id and f"<@{self_user_id}>" in text:
+    elif (self_user_id and f"<@{self_user_id}>" in text) or _owner_direct_message(event, cfg):
         intent = "wake"
     else:
         intent = "queue"
@@ -110,6 +121,7 @@ def _shape(event: dict, cfg: BridgeConfig, self_user_id: str, self_bot_id: str, 
         source,
         event.get("app_id"),
         event.get("user"),
+        channel=channel,
     )
 
 

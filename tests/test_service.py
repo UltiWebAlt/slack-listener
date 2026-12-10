@@ -217,6 +217,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(client.queued, [])
         self.assertEqual(post.calls, [])
 
+    def test_an_owner_direct_message_runs_in_the_dm(self):
+        state = FakeState(Decision("run", "100.000001", True, operation_id="op-run"))
+        client = FakeClient("dm answer")
+        post = FakePost()
+        body = owner_body("status", ts="100.000001")
+        body["event"].update({"channel": "DTEST", "channel_type": "im"})
+        self.bridge(state, client, post).handle(body)
+        self.assertEqual(len(client.runs), 1)
+        self.assertEqual(post.calls[0][:2], ("DTEST", "100.000001"))
+        self.assertEqual(post.calls[0][2], "dm answer\n\n<@UCHATGPT>")
+
     def test_owner_and_chatgpt_wakes_post_once_to_the_root(self):
         for body in (owner_body("<@USELF> run", thread_ts="90.000001"), chatgpt_body(thread_ts="90.000001")):
             with self.subTest(actor=body["event"]["user"]):
@@ -439,10 +450,10 @@ class AppWiringTests(unittest.TestCase):
     def test_create_app_registers_message_and_mention_listeners(self):
         bridge = RecordingBridge()
         app = create_app(lambda app: bridge, app_factory=FakeApp, client_factory=lambda token: object())
-        self.assertEqual(len(app.listeners), 2)
+        self.assertEqual(len(app.listeners), 3)
         for listener in app.listeners:
             listener({"type": "event_callback"}, None)
-        self.assertEqual(bridge.handled, [{"type": "event_callback"}, {"type": "event_callback"}])
+        self.assertEqual(bridge.handled, [{"type": "event_callback"}] * 3)
 
     def test_create_app_injects_one_client_for_the_app_and_posting(self):
         client = object()

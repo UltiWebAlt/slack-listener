@@ -141,7 +141,7 @@ class Bridge:
                 self._flush()
                 return
             decision = self._state.claim(event)
-            self._dispatch(decision, event.text, event.root_ts, announce=True)
+            self._dispatch(decision, event.text, event.root_ts, announce=True, channel=event.channel)
             self._flush()
 
     def _collaborate(self, collab, event: Incoming) -> None:
@@ -403,14 +403,16 @@ class Bridge:
             self._state.posted(key)
             logger.info("posted collaboration message %s to thread %s", key, thread_ts)
 
-    def _dispatch(self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool) -> None:
+    def _dispatch(
+        self, decision: Decision, text: str, fallback_root: str | None, *, announce: bool, channel: str | None = None
+    ) -> None:
         if decision.kind == "ignore":
             return
         if decision.kind == "queue":
-            self._queue(decision, text)
+            self._queue(decision, text, channel)
             return
         if decision.kind == "run":
-            self._run(decision, text, fallback_root)
+            self._run(decision, text, fallback_root, channel)
             return
         if not announce:
             return
@@ -418,11 +420,11 @@ class Bridge:
         if thread_ts is None:
             return
         if decision.kind == "none":
-            self._post(thread_ts, _NO_PAUSED)
+            self._post(thread_ts, _NO_PAUSED, channel)
         elif decision.kind == "choose":
-            self._post(thread_ts, _CHOOSE_PROMPT.format(choices="\n".join(decision.choices)))
+            self._post(thread_ts, _CHOOSE_PROMPT.format(choices="\n".join(decision.choices)), channel)
 
-    def _queue(self, decision: Decision, text: str) -> None:
+    def _queue(self, decision: Decision, text: str, channel: str | None = None) -> None:
         if decision.operation_id is None:
             return
         try:
@@ -430,11 +432,11 @@ class Bridge:
         except Exception:
             logger.exception("queuing Slack text failed for thread %s", decision.root_ts)
             if decision.root_ts is not None:
-                self._post(decision.root_ts, "The bridge could not queue this message to OpenCode.")
+                self._post(decision.root_ts, "The bridge could not queue this message to OpenCode.", channel)
             return
         logger.info("queued Slack text for thread %s", decision.root_ts)
 
-    def _run(self, decision: Decision, text: str, fallback_root: str | None) -> None:
+    def _run(self, decision: Decision, text: str, fallback_root: str | None, channel: str | None = None) -> None:
         if decision.operation_id is None:
             return
         thread_ts = decision.root_ts or fallback_root
@@ -443,21 +445,21 @@ class Bridge:
         except Exception:
             logger.exception("OpenCode run failed for thread %s", thread_ts)
             if thread_ts is not None:
-                self._post(thread_ts, "The bridge lost contact with OpenCode while running this request.")
+                self._post(thread_ts, "The bridge lost contact with OpenCode while running this request.", channel)
             return
         if reply is None:
             logger.warning("OpenCode run produced no reply for thread %s", thread_ts)
             return
         if thread_ts is None:
             return
-        self._post(thread_ts, self._render(reply, decision.allow_chatgpt_mention))
+        self._post(thread_ts, self._render(reply, decision.allow_chatgpt_mention), channel)
 
     def _execute(self, text: str, operation_id: str, metadata: dict) -> str | None:
         with self._run_lock:
             return self._client.run(text, operation_id, metadata)
 
-    def _post(self, thread_ts: str, text: str) -> None:
-        self._post_reply(self._config.channel_id, thread_ts, text)
+    def _post(self, thread_ts: str, text: str, channel: str | None = None) -> None:
+        self._post_reply(channel or self._config.channel_id, thread_ts, text)
         logger.info("posted Slack reply for thread %s", thread_ts)
 
     def _render(self, reply: str, allow_chatgpt_mention: bool) -> str:
