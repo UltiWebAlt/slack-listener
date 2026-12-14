@@ -462,6 +462,12 @@ class OpenCodeClient:
         with self._request("GET", f"/api/session/{quote(self._session, safe='')}", deadline):
             pass
 
+    def sessions(self) -> list[dict]:
+        data = self._read_json(self._sessions, "Invalid OpenCode session list response")
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise OpenCodeError("Invalid OpenCode session list response")
+        return data
+
     def run(self, text: str, operation_id: str, metadata: dict) -> str | None:
         return self.reply(self._session, text, operation_id, metadata)
 

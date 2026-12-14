@@ -150,6 +150,19 @@ class OpenCodeClientTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["Content-Type"], "application/json")
         self.assertTrue(b64decode(kwargs["headers"]["Authorization"].split()[1]) == b"opencode:fixture-only")
 
+    def test_sessions_lists_the_data_array(self):
+        client = self.make([(200, "application/json", b'{"data": [{"id": "ses_x"}]}')])
+        self.assertEqual(client.sessions(), [{"id": "ses_x"}])
+        self.assertEqual(self.transport.calls[0]["method"], "GET")
+        self.assertEqual(self.transport.calls[0]["path"], "/api/session")
+
+    def test_sessions_rejects_a_non_list(self):
+        for body in (b'{"data": {}}', b'{"data": [1]}', b'{"data": null}'):
+            with self.subTest(body=body):
+                client = self.make([(200, "application/json", body)])
+                with self.assertRaises(OpenCodeError):
+                    client.sessions()
+
     def test_http_and_stream_errors_fail_closed(self):
         error = (503, "text/plain", b"")
         for responses in (
