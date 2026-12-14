@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from bridge.config import load_config
-from bridge.service import Bridge, split_slack_text
+from bridge.service import Bridge, last_assistant_message, split_slack_text
 from bridge.state import Decision, State
 from tests.test_control import ControlServerTests, FakeBridge, exchange
 from tests.test_opencode import ACCEPTED, ATTEMPT, PROOF, Transport, log
@@ -277,6 +277,30 @@ class BridgeForwardTests(unittest.TestCase):
             )
 
 
+def assistant(message_id, text):
+    return {"type": "assistant", "id": message_id, "content": [{"type": "text", "text": text}]}
+
+
+def idle(outcome="succeeded"):
+    return {"type": "idle", "outcome": outcome}
+
+
+class LastAssistantMessageTests(unittest.TestCase):
+    def test_returns_the_last_completed_assistant_text(self):
+        context = [{"type": "user", "content": "hi"}, assistant("msg_a", "short reply"), idle()]
+        self.assertEqual(last_assistant_message(context), ("msg_a", "short reply"))
+
+    def test_returns_none_when_the_session_failed(self):
+        self.assertIsNone(last_assistant_message([assistant("msg_a", "text"), idle("failed")]))
+
+    def test_returns_none_without_assistant_text(self):
+        self.assertIsNone(last_assistant_message([{"type": "user", "content": "hi"}, idle()]))
+
+    def test_returns_the_most_recent_assistant_message(self):
+        context = [assistant("msg_a", "first"), assistant("msg_b", "second"), idle()]
+        self.assertEqual(last_assistant_message(context), ("msg_b", "second"))
+
+
 class SplitSlackTextTests(unittest.TestCase):
     def test_short_text_is_one_part(self):
         self.assertEqual(split_slack_text("short"), ["short"])
@@ -394,7 +418,7 @@ class ReplyTransport(Transport):
 
 
 class RelayConfigTests(unittest.TestCase):
-    def test_thread_relay_defaults_to_off_and_must_be_boolean(self):
+    def test_thread_relay_defaults_to_on_and_must_be_boolean(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "bridge.toml"
             base = (
@@ -404,9 +428,9 @@ class RelayConfigTests(unittest.TestCase):
                 'control_socket = ".bridge/control.sock"\nmax_bot_turns = 2\n'
             )
             path.write_text(base)
-            self.assertFalse(load_config(path).thread_relay)
-            path.write_text(base + "thread_relay = true\n")
             self.assertTrue(load_config(path).thread_relay)
+            path.write_text(base + "thread_relay = false\n")
+            self.assertFalse(load_config(path).thread_relay)
             path.write_text(base + 'thread_relay = "yes"\n')
             with self.assertRaises(ValueError):
                 load_config(path)

@@ -60,6 +60,28 @@ def split_slack_text(text: str, limit: int = SLACK_MESSAGE_CHARS) -> list[str]:
     return parts
 
 
+def last_assistant_message(context: list[dict]) -> tuple[str, str] | None:
+    if not context:
+        return None
+    last = context[-1]
+    if last.get("type") != "idle" or last.get("outcome") != "succeeded":
+        return None
+    for message in reversed(context[:-1]):
+        if message.get("type") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            return None
+        text = "\n".join(
+            part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
+        )
+        message_id = message.get("id")
+        if text.strip() and isinstance(message_id, str):
+            return message_id, text
+        return None
+    return None
+
+
 def slack_post_reply(client: Any) -> PostReply:
     def post(channel: str, thread_ts: str, text: str) -> None:
         client.chat_postMessage(
