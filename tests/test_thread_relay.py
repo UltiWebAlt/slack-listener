@@ -301,6 +301,101 @@ class LastAssistantMessageTests(unittest.TestCase):
         self.assertEqual(last_assistant_message(context), ("msg_b", "second"))
 
 
+class SessionRelayTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = self.enterContext(TemporaryDirectory())
+
+    def make(self, sessions, contexts):
+        state = State(Path(self.directory) / "state.db", 2, channel_id="CTEST")
+        client = SessionClient(sessions, contexts)
+        posts = RecordingPost()
+        roots = NewThreadSequence()
+        bridge = Bridge(
+            state=state,
+            client=client,
+            config=CFG,
+            self_user_id="USELF",
+            self_bot_id="BSELF",
+            post_reply=posts,
+            post_forward=roots,
+        )
+        return state, bridge, client, posts, roots
+
+    def test_a_short_reply_becomes_a_thread_root(self):
+        sessions = [{"id": SESSION, "title": "Fix the relay", "parentID": None}]
+        contexts = {SESSION: [assistant(MESSAGE, "ok"), idle()]}
+        state, bridge, _, posts, roots = self.make(sessions, contexts)
+        bridge._relay_sessions()
+        self.assertEqual(roots.calls, [("CTEST", f"OpenCode: Fix the relay [{SESSION[-8:]}]")])
+        self.assertEqual(posts.calls, [("CTEST", THREAD, "ok")])
+        self.assertEqual(state.session_thread(SESSION), THREAD)
+        self.assertEqual(state.linked_session(THREAD), SESSION)
+
+    def test_the_same_reply_is_relayed_once(self):
+        sessions = [{"id": SESSION, "title": "T", "parentID": None}]
+        contexts = {SESSION: [assistant(MESSAGE, "ok"), idle()]}
+        _, bridge, _, posts, roots = self.make(sessions, contexts)
+        bridge._relay_sessions()
+        bridge._relay_sessions()
+        self.assertEqual(len(roots.calls), 1)
+        self.assertEqual(len(posts.calls), 1)
+
+    def test_a_later_reply_reuses_the_same_thread(self):
+        sessions = [{"id": SESSION, "title": "T", "parentID": None}]
+        contexts = {SESSION: [assistant(MESSAGE, "ok"), idle()]}
+        _, bridge, client, posts, roots = self.make(sessions, contexts)
+        bridge._relay_sessions()
+        second = "msg_second"
+        contexts[SESSION] = [assistant(MESSAGE, "ok"), assistant(second, "again"), idle()]
+        bridge._relay_sessions()
+        self.assertEqual(len(roots.calls), 1)
+        self.assertEqual(posts.calls, [("CTEST", THREAD, "ok"), ("CTEST", THREAD, "again")])
+
+    def test_the_bridge_session_and_subagents_are_skipped(self):
+        sessions = [
+            {"id": CFG.session_id, "title": "bridge", "parentID": None},
+            {"id": "ses_child", "title": "sub", "parentID": SESSION},
+        ]
+        _, bridge, client, posts, roots = self.make(sessions, {})
+        bridge._relay_sessions()
+        self.assertEqual(roots.calls, [])
+        self.assertEqual(posts.calls, [])
+        self.assertEqual(client.context_calls, [])
+
+    def test_a_failed_session_posts_nothing(self):
+        sessions = [{"id": SESSION, "title": "T", "parentID": None}]
+        contexts = {SESSION: [assistant(MESSAGE, "half"), idle("failed")]}
+        _, bridge, _, posts, roots = self.make(sessions, contexts)
+        bridge._relay_sessions()
+        self.assertEqual(roots.calls, [])
+        self.assertEqual(posts.calls, [])
+
+
+class SessionClient:
+    def __init__(self, sessions, contexts):
+        self._sessions = sessions
+        self._contexts = contexts
+        self.context_calls = []
+
+    def sessions(self):
+        return self._sessions
+
+    def context(self, session_id):
+        self.context_calls.append(session_id)
+        return self._contexts.get(session_id, [])
+
+
+class NewThreadSequence:
+    def __init__(self):
+        self.calls = []
+        self._next = 0
+
+    def __call__(self, channel, text):
+        self.calls.append((channel, text))
+        self._next += 1
+        return THREAD if self._next == 1 else SECOND
+
+
 class SplitSlackTextTests(unittest.TestCase):
     def test_short_text_is_one_part(self):
         self.assertEqual(split_slack_text("short"), ["short"])

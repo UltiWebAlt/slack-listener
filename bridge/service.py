@@ -205,6 +205,42 @@ class Bridge:
         for part in split_slack_text(text):
             self._post(root, part)
 
+    def _relay_sessions(self) -> None:
+        if self._post_forward is None:
+            return
+        try:
+            sessions = self._client.sessions()
+        except Exception:
+            logger.exception("listing OpenCode sessions failed")
+            return
+        for session in sessions:
+            session_id = session.get("id")
+            if not isinstance(session_id, str) or session_id == self._config.session_id or session.get("parentID"):
+                continue
+            self._relay_one(session)
+
+    def _relay_one(self, session: dict) -> None:
+        session_id = session["id"]
+        try:
+            context = self._client.context(session_id)
+        except Exception:
+            logger.exception("reading OpenCode session %s failed", session_id)
+            return
+        message = last_assistant_message(context)
+        if message is None:
+            return
+        message_id, text = message
+        if self._state.forwarded_thread(session_id, message_id) is not None:
+            return
+        root = self._state.session_thread(session_id)
+        if root is None:
+            label = " ".join((session.get("title") or "").split())[:120] or "Untitled session"
+            root = self._post_forward(self._config.channel_id, f"OpenCode: {label} [{session_id[-8:]}]")
+        for part in split_slack_text(_escape_slack_markup(text)):
+            self._post(root, part)
+        self._state.link_session(session_id, root, message_id)
+        logger.info("relayed OpenCode session %s to thread %s", session_id, root)
+
     def _reply_in_linked_thread(self, event: Incoming) -> bool:
         if self._post_forward is None:
             return False
@@ -303,6 +339,7 @@ class Bridge:
                 logger.exception("bridge cycle failed")
 
     def _cycle(self) -> None:
+        self._relay_sessions()
         self._answer_pending()
         self._poll()
         with self._lock:
