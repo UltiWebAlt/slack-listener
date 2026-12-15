@@ -1,11 +1,22 @@
 # Slack–OpenCode bridge
 
-This Bolt for Python app connects one Slack channel to one dedicated OpenCode session. Ordinary channel text becomes silent OpenCode inbox input. Explicit mentions start bounded, threaded runs. The channel owner can resume a paused thread from Slack or from the OpenCode TUI.
+This Bolt for Python app connects one Slack channel to one dedicated OpenCode session. Ordinary channel text becomes silent OpenCode inbox input. Explicit mentions start bounded, threaded runs. The channel owner can resume a paused thread from Slack or from the OpenCode TUI, and can reach the agent by direct message.
+
+## Enhancements over a plain bridge
+
+Beyond relaying messages into OpenCode, the bridge adds:
+
+- **Owner direct messages.** The owner can DM the bot instead of posting in the channel. A DM is treated as a wake: it runs the agent and replies in that DM. DMs from anyone else, and bot or `bot_message` DMs, are ignored. Delivery requires the `message.im` bot event and the `im:history` bot scope.
+- **Per-session thread relay.** A long OpenCode reply (`> 1,500` characters) is forwarded into a Slack thread bound to the OpenCode session that produced it. Each session gets exactly one thread root, persisted so later replies reuse it. Links are immutable, one session per thread and one thread per session. This needs the `opencode_server` plugin and is on by default (`thread_relay = true`).
+- **Two-way conversation in relayed threads.** An owner reply inside a relayed thread is submitted back to *that* session only, so follow-up discussion stays correlated with the session that opened the thread. The bridge answers in the same thread and deduplicates each reply so a reply is never relayed or submitted twice.
+- **Failure visibility.** When queuing to OpenCode or running a request fails, the bridge posts a short notice in the originating thread instead of failing silently, and logs the exception to the journal and, when available, to syslog. Uncaught exceptions from the main and worker threads are logged too.
+- **Message splitting.** Replies longer than a Slack message are split on line boundaries into Slack-sized parts so nothing is dropped at the API limit.
 
 ## Behavior
 
 - Ordinary new text from the owner or the configured ChatGPT bot is queued to the dedicated session with `resume: false`. The bridge posts no reply and adds no reaction.
 - An explicit `@OpenCode` mention from the owner or the configured ChatGPT bot starts a run. The bridge posts one reply in the originating Slack thread; a top-level mention starts its own thread.
+- A direct message from the owner starts a run and replies in the DM. Non-owner, bot, and `bot_message` DMs are ignored.
 - The bridge escapes Slack control markup in model output. Only the bridge can append the configured ChatGPT mention, and only while the thread still has a turn available.
 - A plain composer message in OpenCode is ordinary agent input. It is not a control command.
 
@@ -22,6 +33,14 @@ This Bolt for Python app connects one Slack channel to one dedicated OpenCode se
 4. Set the required secrets in the process environment. Use names only in documentation and configuration; never write values into `bridge.toml`, source, tests, or logs.
 5. Start the OpenCode service and create the dedicated bridge session before starting the bridge.
 6. Start the bridge with `.venv/bin/python app.py` or use the [systemd user unit](deploy/README.md).
+
+### Thread relay configuration
+
+Thread relay is controlled by `thread_relay` in `bridge.toml`. It defaults to `true`, so relay runs whenever the `opencode_server` plugin is loaded. Set `thread_relay = false` to opt out. When enabled, the bridge forwards long replies from non-bridge sessions into their Slack thread over the control socket. The `opencode_server` plugin must also be loaded in OpenCode with the socket option pointing at `control_socket`; see [OpenCode server plugin](#opencode-server-plugin).
+
+### Manifest permissions
+
+The shipped `manifest.json` requests the bot scopes and events the bridge needs, including `message.channels`, `message.im`, `app_mention`, and the `im:history` and `channels:history` scopes that drive channel and DM history polling. Re-install the app after changing the manifest so the added scopes and events take effect.
 
 ### Environment secrets
 
@@ -91,9 +110,32 @@ To use it, configure OpenCode to load the `opencode_cli` directory as a local TU
 
 If the socket is unavailable or the request fails, the command shows an error toast, returns a nonzero result from its handler, and does not fall back to a prompt.
 
+### OpenCode server plugin
+
+`opencode_server/index.ts` is a local OpenCode server plugin that forwards long session replies to Slack. It subscribes to `session.execution.succeeded`, reads the last completed assistant message, and, when it exceeds 1,500 characters, sends `{ session_id, message_id, text, title }` to the bridge over the control socket. It skips subagent sessions and sessions outside its own working directory, records the forwarded message ID so a reply is forwarded once, and truncates anything beyond about 39,000 characters before sending.
+
+The plugin requires a `socket` option set to an absolute path, normally the same value as `control_socket`. Without a valid absolute path it logs a warning and disables itself. It has no package dependencies beyond the OpenCode plugin API.
+
+### Thread relay
+
+With `thread_relay = true` and the server plugin loaded, the bridge:
+
+- Binds each OpenCode session to one immutable Slack thread root, persisted in the state database.
+- Posts the first forwarded reply of a session as a top-level thread root, labeled with the session title and a short session suffix, and posts later replies of the same session into that thread.
+- Splits forwarded text on line boundaries at about 3,900 characters per Slack message.
+- Never forwards the dedicated bridge session itself.
+- Treats an owner reply inside a relayed thread as input to that session only, answers in the same thread, and claims each relay once so replies are neither submitted nor forwarded twice.
+
+Relay requires an absolute `socket` path for the plugin that matches `control_socket`. Setting `thread_relay = false`, or leaving no forward poster configured, disables forwarding.
+
 ## Failure behavior
 
 - A run without a provable completion posts nothing to Slack.
+- If queuing text to OpenCode fails, the bridge posts "The bridge could not queue this message to OpenCode." in the originating thread.
+- If a run loses contact with OpenCode, the bridge posts "The bridge lost contact with OpenCode while running this request." in the thread.
+- If a relayed-thread reply cannot reach OpenCode, the bridge posts "The bridge could not reach OpenCode for this reply." in that thread.
+- Exceptions from bridge cycles, queue calls, runs, and relay calls are logged to the journal, mirrored to syslog as ERROR when `/dev/log` is available, and uncaught exceptions from the main and worker threads are logged.
+- Replies longer than a Slack message are split into parts; a forwarded reply is truncated with a note when it exceeds the forward limit.
 - An ambiguous Slack post is not retried automatically. If the post fails, the turn stays spent and the owner sees no Slack notice; the run is not repeated.
 - `/continue` from the TUI times out after a few seconds. If another run holds the orchestration lock, the command starts nothing and the toast says so; retry once the run finishes. A timeout is not proof that nothing happened: the command may have already passed the lock, so check the thread before retrying.
 - A paused thread selection is never guessed. Multiple candidates are listed by exact thread ID.
@@ -157,11 +199,13 @@ pip install -e ".[dev]"
 Run the tests and checks:
 
 ```sh
-python -m unittest discover -s tests
+.venv/bin/python -m unittest discover -s tests
 node --test tests/test_cli.mjs
 ruff check .
 ruff format --check .
 ```
+
+The plugin and relay behavior are covered by `tests/test_thread_relay.py`; the TUI control plugin is covered by `tests/test_cli.mjs`. The `opencode_server` relay plugin is exercised through the relay tests and the Slack flow rather than a dedicated Node test.
 
 ## Resources
 
