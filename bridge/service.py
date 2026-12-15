@@ -72,9 +72,7 @@ def last_assistant_message(context: list[dict]) -> tuple[str, str] | None:
         content = message.get("content")
         if not isinstance(content, list):
             return None
-        text = "\n".join(
-            part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
-        )
+        text = "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
         message_id = message.get("id")
         if text.strip() and isinstance(message_id, str):
             return message_id, text

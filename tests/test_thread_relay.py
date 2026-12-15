@@ -343,7 +343,7 @@ class SessionRelayTests(unittest.TestCase):
     def test_a_later_reply_reuses_the_same_thread(self):
         sessions = [{"id": SESSION, "title": "T", "parentID": None}]
         contexts = {SESSION: [assistant(MESSAGE, "ok"), idle()]}
-        _, bridge, client, posts, roots = self.make(sessions, contexts)
+        _, bridge, _client, posts, roots = self.make(sessions, contexts)
         bridge._relay_sessions()
         second = "msg_second"
         contexts[SESSION] = [assistant(MESSAGE, "ok"), assistant(second, "again"), idle()]

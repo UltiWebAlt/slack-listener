@@ -22,7 +22,7 @@ class BridgeConfig:
     delegated_app_ids: tuple[str, ...] = ()
     collab_enabled: bool = False
     collab_message_limit: int = MAX_COLLAB_MESSAGE_CHARS
-    thread_relay: bool = False
+    thread_relay: bool = True
 
 
 def _required_text(values: dict, field: str) -> str:
@@ -50,7 +50,7 @@ def load_config(path: Path) -> BridgeConfig:
     poll_interval = values.get("polling_interval_seconds", 5)
     collab_enabled = values.get("collab_enabled", False)
     message_limit = values.get("collab_message_limit", MAX_COLLAB_MESSAGE_CHARS)
-    thread_relay = values.get("thread_relay", False)
+    thread_relay = values.get("thread_relay", True)
     if type(cap) is not int or cap <= 0:
         raise ValueError("max_bot_turns must be a positive integer")
     if type(collab_enabled) is not bool:
