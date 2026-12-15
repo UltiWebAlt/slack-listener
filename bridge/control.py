@@ -5,6 +5,7 @@ import re
 import socket
 import stat
 import threading
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ WRITE_TIMEOUT_SECONDS = 2.0
 THREAD_TS = re.compile(r"[0-9]{1,20}\.[0-9]{1,20}")
 SESSION_ID = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
 MESSAGE_ID = re.compile(r"msg_[A-Za-z0-9_-]{1,128}")
+CODEX_SESSION_ID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}")
 ERROR_RESPONSE = {"kind": "error", "root_ts": None, "choices": []}
 
 
@@ -31,6 +33,15 @@ ERROR_RESPONSE = {"kind": "error", "root_ts": None, "choices": []}
 class Forward:
     session_id: str
     message_id: str
+    text: str
+    title: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentForward:
+    provider: str
+    session_id: str
+    turn_id: str
     text: str
     title: str | None = None
 
@@ -81,7 +92,7 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
-def _read_request(connection: socket.socket) -> tuple[str | None, Forward | None]:
+def _read_request(connection: socket.socket) -> tuple[str | None, Forward | AgentForward | None]:
     chunks = []
     total = 0
     while True:
@@ -102,6 +113,39 @@ def _read_request(connection: socket.socket) -> tuple[str | None, Forward | None
     if not isinstance(payload, dict):
         raise ControlError("invalid request")
     keys = set(payload)
+    if (
+        keys
+        in (
+            {"provider", "session_id", "turn_id", "text"},
+            {"provider", "session_id", "turn_id", "text", "title"},
+            {"provider", "session_id", "turn_id", "text", "cwd"},
+            {"provider", "session_id", "turn_id", "text", "title", "cwd"},
+        )
+        and isinstance(payload.get("provider"), str)
+        and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", payload["provider"])
+    ):
+        provider, session_id, turn_id, text, title = (
+            payload["provider"],
+            payload["session_id"],
+            payload["turn_id"],
+            payload["text"],
+            payload.get("title"),
+        )
+        if not isinstance(session_id, str) or CODEX_SESSION_ID.fullmatch(session_id) is None:
+            raise ControlError("invalid Codex session_id")
+        if not isinstance(turn_id, str) or CODEX_SESSION_ID.fullmatch(turn_id) is None:
+            raise ControlError("invalid Codex turn_id")
+        if not isinstance(text, str) or not 1500 < len(text) <= 39000:
+            raise ControlError("invalid forwarded text")
+        if title is not None and (
+            not isinstance(title, str) or not title.strip() or len(title) > 500 or any(c in title for c in "\r\n")
+        ):
+            raise ControlError("invalid title")
+        session_id = str(uuid.UUID(session_id)) if CODEX_SESSION_ID.fullmatch(session_id) else session_id
+        turn_id = str(uuid.UUID(turn_id)) if CODEX_SESSION_ID.fullmatch(turn_id) else turn_id
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", session_id) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", turn_id):
+            raise ControlError("invalid agent session or turn id")
+        return None, AgentForward(provider, session_id, turn_id, text, title)
     if keys == {"thread_ts"}:
         thread_ts = payload["thread_ts"]
         if thread_ts is None:
@@ -161,10 +205,15 @@ def _handle(connection: socket.socket, bridge: Bridge) -> None:
         connection.settimeout(READ_TIMEOUT_SECONDS)
         thread_ts, link = _read_request(connection)
         if link is not None:
-            root = bridge.forward(link.session_id, link.message_id, link.text, link.title)
+            if isinstance(link, AgentForward):
+                root = bridge.forward_agent(link.provider, link.session_id, link.turn_id, link.text, link.title)
+                kind = "codex_forwarded"
+            else:
+                root = bridge.forward(link.session_id, link.message_id, link.text, link.title)
+                kind = "forwarded"
             if root is not None:
                 logger.info("forwarded a long reply to thread %s", root)
-            response = {"ok": root is not None, "root_ts": root, "kind": "forwarded"}
+            response = {"ok": root is not None, "root_ts": root, "kind": kind}
         else:
             response = _response_for(bridge.continue_thread(thread_ts))
     except ControlError:

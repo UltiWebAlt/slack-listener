@@ -22,7 +22,13 @@ class BridgeConfig:
     delegated_app_ids: tuple[str, ...] = ()
     collab_enabled: bool = False
     collab_message_limit: int = MAX_COLLAB_MESSAGE_CHARS
-    thread_relay: bool = False
+    thread_relay: bool = True
+    codex_relay: bool = False
+    agent_relay_providers: tuple[str, ...] = ()
+
+    @property
+    def enabled_agent_providers(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(self.agent_relay_providers + (("codex",) if self.codex_relay else ())))
 
 
 def _required_text(values: dict, field: str) -> str:
@@ -50,7 +56,9 @@ def load_config(path: Path) -> BridgeConfig:
     poll_interval = values.get("polling_interval_seconds", 5)
     collab_enabled = values.get("collab_enabled", False)
     message_limit = values.get("collab_message_limit", MAX_COLLAB_MESSAGE_CHARS)
-    thread_relay = values.get("thread_relay", False)
+    thread_relay = values.get("thread_relay", True)
+    codex_relay = values.get("codex_relay", False)
+    providers = values.get("agent_relay_providers", ())
     if type(cap) is not int or cap <= 0:
         raise ValueError("max_bot_turns must be a positive integer")
     if type(collab_enabled) is not bool:
@@ -59,6 +67,15 @@ def load_config(path: Path) -> BridgeConfig:
         raise ValueError(f"collab_message_limit must be an integer from 1 to {MAX_COLLAB_MESSAGE_CHARS}")
     if type(thread_relay) is not bool:
         raise ValueError("thread_relay must be a boolean")
+    if type(codex_relay) is not bool:
+        raise ValueError("codex_relay must be a boolean")
+    if (
+        not isinstance(providers, (list, tuple))
+        or not all(isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", item) for item in providers)
+        or len(set(providers)) != len(providers)
+    ):
+        raise ValueError("agent_relay_providers must contain unique provider names")
+    providers = tuple(providers) + (("codex",) if codex_relay and "codex" not in providers else ())
     if type(poll_interval) is not int or poll_interval <= 0:
         raise ValueError("polling_interval_seconds must be a positive integer")
     text = {
@@ -72,6 +89,8 @@ def load_config(path: Path) -> BridgeConfig:
                 "collab_enabled",
                 "collab_message_limit",
                 "thread_relay",
+                "codex_relay",
+                "agent_relay_providers",
             }
         )
     }
@@ -114,4 +133,6 @@ def load_config(path: Path) -> BridgeConfig:
         collab_enabled=collab_enabled,
         collab_message_limit=message_limit,
         thread_relay=thread_relay,
+        codex_relay=codex_relay,
+        agent_relay_providers=providers,
     )

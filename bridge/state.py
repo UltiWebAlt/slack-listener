@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -254,6 +255,43 @@ class State:
     def forwarded_thread(self, session_id: str, message_id: str) -> str | None:
         return self._relay_value(f"slack_forward:{session_id}:{message_id}")
 
+    def codex_thread(self, session_id: str) -> str | None:
+        return self.agent_thread("codex", session_id)
+
+    def link_agent_session(self, provider: str, session_id: str, root_ts: str) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", provider) or not root_ts or not session_id:
+            raise ValueError("invalid agent session link")
+        with self._transaction() as db:
+            root = db.execute(
+                "SELECT value FROM metadata WHERE key = ?", (f"agent_slack_session:{provider}:{session_id}",)
+            ).fetchone()
+            owner = db.execute(
+                "SELECT value FROM metadata WHERE key = ?", (f"agent_slack_link:{provider}:{root_ts}",)
+            ).fetchone()
+            if (root and root[0] != root_ts) or (owner and owner[0] != session_id):
+                raise ValueError("agent Slack thread binding cannot be changed")
+            db.executemany(
+                "INSERT OR IGNORE INTO metadata (key, value) VALUES (?, ?)",
+                (
+                    (f"agent_slack_link:{provider}:{root_ts}", session_id),
+                    (f"agent_slack_session:{provider}:{session_id}", root_ts),
+                ),
+            )
+
+    def linked_agent_session(self, provider: str, root_ts: str) -> str | None:
+        return self._relay_value(f"agent_slack_link:{provider}:{root_ts}")
+
+    def agent_thread(self, provider: str, session_id: str) -> str | None:
+        return self._relay_value(f"agent_slack_session:{provider}:{session_id}")
+
+    def link_codex_session(self, session_id: str, root_ts: str) -> None:
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", session_id):
+            raise ValueError("invalid Codex session link")
+        self.link_agent_session("codex", session_id, root_ts)
+
+    def linked_codex_session(self, root_ts: str) -> str | None:
+        return self.linked_agent_session("codex", root_ts)
+
     def _relay_value(self, key: str) -> str | None:
         with self._transaction() as db:
             row = db.execute("SELECT value FROM metadata WHERE key = ?", (key,)).fetchone()
@@ -262,6 +300,13 @@ class State:
     def claim_relay(self, event_key: str) -> bool:
         with self._transaction() as db:
             return db.execute("INSERT OR IGNORE INTO claims (event_key) VALUES (?)", (event_key,)).rowcount == 1
+
+    def claimed_relay(self, event_key: str) -> bool:
+        with self._transaction() as db:
+            return db.execute("SELECT 1 FROM claims WHERE event_key = ?", (event_key,)).fetchone() is not None
+
+    def claim_agent_turn(self, provider: str, session_id: str, turn_id: str) -> bool:
+        return self.claim_relay(f"agent-forward:{provider}:{session_id}:{turn_id}")
 
     def linked_session(self, root_ts: str) -> str | None:
         value = self._relay_value(f"slack_link:{root_ts}")

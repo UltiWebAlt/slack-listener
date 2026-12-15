@@ -1,5 +1,6 @@
 import json
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -78,6 +79,9 @@ class LinkedState:
     def linked_session(self, root_ts):
         return self.links.get(root_ts)
 
+    def linked_codex_session(self, root_ts):
+        return None
+
     def claim_relay(self, key):
         if key in self.claimed:
             return False
@@ -115,10 +119,14 @@ class RelayClient:
         self.answer = reply
         self.replies = []
         self.runs = []
+        self.queued = []
 
     def reply(self, session_id, text, operation_id, metadata):
         self.replies.append((session_id, text, operation_id, metadata))
         return self.answer
+
+    def queue(self, text, operation_id, metadata):
+        self.queued.append((text, operation_id, metadata))
 
 
 class StateLinkTests(unittest.TestCase):
@@ -164,6 +172,124 @@ class StateLinkTests(unittest.TestCase):
             state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
             self.assertTrue(state.claim_relay("TTEST:CTEST:1.000002"))
             self.assertFalse(state.claim_relay("TTEST:CTEST:1.000002"))
+
+    def test_codex_bindings_are_separate_and_persistent(self):
+        first = "12345678-1234-4234-8234-123456789abc"
+        second = "22345678-1234-4234-8234-123456789abc"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.db"
+            state = State(path, 2, channel_id="CTEST")
+            state.link_codex_session(first, THREAD)
+            state.link_codex_session(second, SECOND)
+            reopened = State(path, 2, channel_id="CTEST")
+            self.assertEqual(reopened.linked_codex_session(THREAD), first)
+            self.assertEqual(reopened.codex_thread(second), SECOND)
+            with self.assertRaises(ValueError):
+                reopened.link_codex_session(second, THREAD)
+
+
+class CodexThreadRelayTests(unittest.TestCase):
+    FIRST = "12345678-1234-4234-8234-123456789abc"
+    SECOND_SESSION = "22345678-1234-4234-8234-123456789abc"
+
+    def make_bridge(self, state, *, roots=None):
+        roots = iter(roots or (THREAD, SECOND))
+        posted = NewThreadPost()
+        replies = RecordingPost()
+        queued = []
+
+        def post_root(channel, text):
+            posted(channel, text)
+            return next(roots)
+
+        bridge = Bridge(
+            state=state,
+            client=RelayClient(),
+            config=replace(CFG, codex_relay=True),
+            self_user_id="USELF",
+            self_bot_id="BSELF",
+            post_reply=replies,
+            post_forward=post_root,
+            queue_codex=lambda session, text: queued.append((session, text)) or True,
+        )
+        return bridge, posted, replies, queued
+
+    def test_two_codex_sessions_get_distinct_threads(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            bridge, posted, _, _ = self.make_bridge(state)
+            self.assertEqual(bridge.forward_codex(self.FIRST, "12345678-1234-4234-8234-123456789abd", TEXT), THREAD)
+            self.assertEqual(bridge.forward_codex(self.SECOND_SESSION, "22345678-1234-4234-8234-123456789abd", TEXT), SECOND)
+            self.assertEqual(state.linked_codex_session(THREAD), self.FIRST)
+            self.assertEqual(state.linked_codex_session(SECOND), self.SECOND_SESSION)
+            self.assertEqual(len(posted.calls), 2)
+
+    def test_duplicate_turn_is_forwarded_once(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            bridge, posted, replies, _ = self.make_bridge(state)
+            turn = "12345678-1234-4234-8234-123456789abd"
+            self.assertEqual(bridge.forward_codex(self.FIRST, turn, TEXT), THREAD)
+            self.assertEqual(bridge.forward_codex(self.FIRST, turn, TEXT), THREAD)
+            self.assertEqual(len(posted.calls), 1)
+            self.assertEqual(replies.calls, [])
+
+    def test_linked_codex_reply_routes_to_only_its_session_once(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            state.link_codex_session(self.FIRST, THREAD)
+            bridge, _, _, queued = self.make_bridge(state)
+            body = owner_body("continue work", ts="100.000111", thread_ts=THREAD)
+            bridge.handle(body)
+            bridge.handle(body)
+            self.assertEqual(queued, [(self.FIRST, "continue work")])
+
+    def test_cross_channel_event_on_linked_root_is_consumed_without_routing(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            state.link_codex_session(self.FIRST, THREAD)
+            bridge, _, _, queued = self.make_bridge(state)
+            body = owner_body("do not route", ts="100.000112", thread_ts=THREAD)
+            body["event"]["channel"] = "COTHER"
+            bridge.handle(body)
+            self.assertEqual(queued, [])
+
+    def test_unlinked_thread_is_not_routed_to_a_codex_session(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            bridge, _, _, queued = self.make_bridge(state)
+            body = owner_body("ordinary bridge input", ts="100.000113", thread_ts=THREAD)
+            bridge.handle(body)
+            self.assertEqual(queued, [])
+
+    def test_registered_future_provider_uses_its_own_transport_and_binding(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            roots = iter((THREAD,))
+            sent = []
+            queued = []
+            bridge = Bridge(
+                state=state,
+                client=RelayClient(),
+                config=replace(CFG, agent_relay_providers=("taskrunner",)),
+                self_user_id="USELF",
+                self_bot_id="BSELF",
+                post_reply=lambda *args: None,
+                post_forward=lambda channel, text: next(roots),
+                post_agent=lambda provider, thread, text: sent.append((provider, thread, text)) or THREAD,
+                queue_agent=lambda provider, session, text: queued.append((provider, session, text)) or True,
+            )
+            self.assertEqual(bridge.forward_agent("taskrunner", "job-31", "turn-9", TEXT), THREAD)
+            self.assertEqual(state.linked_agent_session("taskrunner", THREAD), "job-31")
+            bridge.handle(owner_body("resume job", ts="100.000114", thread_ts=THREAD))
+            self.assertEqual(queued, [("taskrunner", "job-31", "resume job")])
+            self.assertEqual(sent[0][0], "taskrunner")
+
+    def test_unregistered_provider_is_rejected(self):
+        with TemporaryDirectory() as directory:
+            state = State(Path(directory) / "state.db", 2, channel_id="CTEST")
+            bridge, _, _, _ = self.make_bridge(state)
+            self.assertIsNone(bridge.forward_agent("taskrunner", "job-31", "turn-9", TEXT))
 
 
 class BridgeForwardTests(unittest.TestCase):
@@ -343,7 +469,7 @@ class SessionRelayTests(unittest.TestCase):
     def test_a_later_reply_reuses_the_same_thread(self):
         sessions = [{"id": SESSION, "title": "T", "parentID": None}]
         contexts = {SESSION: [assistant(MESSAGE, "ok"), idle()]}
-        _, bridge, client, posts, roots = self.make(sessions, contexts)
+        _, bridge, _, posts, roots = self.make(sessions, contexts)
         bridge._relay_sessions()
         second = "msg_second"
         contexts[SESSION] = [assistant(MESSAGE, "ok"), assistant(second, "again"), idle()]

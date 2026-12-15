@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import build_app, main
+from app import build_app, main, queue_codex
 from bridge.control import ControlError, serve_control
 from bridge.state import Decision
 
@@ -227,6 +227,26 @@ class RecordingBridge:
 
 
 class ControlWiringTests(unittest.TestCase):
+    def test_queue_codex_uses_absolute_configured_command_as_argv(self):
+        with (
+            patch.dict(os.environ, {"CODEX_RELAY_COMMAND": "/opt/codex/bin/codex"}),
+            patch("app.os.access", return_value=True),
+            patch("app.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="queued", stderr="")) as run,
+        ):
+            self.assertTrue(queue_codex("thread-1", "resume this"))
+        run.assert_called_once_with(
+            ["/opt/codex/bin/codex", "queue", "--thread", "thread-1", "--message", "resume this", "--resume"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    def test_queue_codex_rejects_non_absolute_configured_command(self):
+        with patch.dict(os.environ, {"CODEX_RELAY_COMMAND": "codex"}), patch("app.subprocess.run") as run:
+            self.assertFalse(queue_codex("thread-1", "resume this"))
+        run.assert_not_called()
+
     def test_build_app_returns_the_bridge_the_slack_listener_uses(self):
         bridge = RecordingBridge()
         app, captured = build_app(

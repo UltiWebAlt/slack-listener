@@ -13,3 +13,9 @@ max_bot_turns = 10
 # Collaborative diagnostic sessions (bounded: 5 exchanges, 5 minutes, read-only).
 collab_enabled = false
 collab_message_limit = 1500
+# Forward long session replies into per-session Slack threads (needs the opencode_server plugin).
+# Enabled by default; set to false to disable.
+thread_relay = true
+# Enable Codex session thread forwarding and reply routing.
+codex_relay = false
+agent_relay_providers = ["codex"]

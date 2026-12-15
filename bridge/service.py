@@ -72,9 +72,7 @@ def last_assistant_message(context: list[dict]) -> tuple[str, str] | None:
         content = message.get("content")
         if not isinstance(content, list):
             return None
-        text = "\n".join(
-            part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"
-        )
+        text = "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
         message_id = message.get("id")
         if text.strip() and isinstance(message_id, str):
             return message_id, text
@@ -109,6 +107,9 @@ class Bridge:
         poller: HistoryPoller | None = None,
         collaboration_executor: RestrictedCollaborationExecutor | None = None,
         post_forward: Callable[[str, str], str] | None = None,
+        queue_codex: Callable[[str, str], bool] | None = None,
+        queue_agent: Callable[[str, str, str], bool] | None = None,
+        post_agent: Callable[[str, str, str], str] | None = None,
     ):
         self._state = state
         self._client = client
@@ -117,6 +118,9 @@ class Bridge:
         self._self_bot_id = self_bot_id
         self._post_reply = post_reply
         self._post_forward = post_forward
+        self._queue_codex = queue_codex
+        self._queue_agent = queue_agent
+        self._post_agent = post_agent
         self._forward_lock = Lock()
         self._poller = poller
         self._collaboration_executor = collaboration_executor
@@ -242,8 +246,44 @@ class Bridge:
         logger.info("relayed OpenCode session %s to thread %s", session_id, root)
 
     def _reply_in_linked_thread(self, event: Incoming) -> bool:
-        if self._post_forward is None:
+        if self._post_forward is None and self._post_agent is None:
             return False
+        agent_session = next(
+            (
+                (provider, self._state.linked_agent_session(provider, event.root_ts))
+                for provider in self._config.enabled_agent_providers
+                if self._state.linked_agent_session(provider, event.root_ts) is not None
+            ),
+            None,
+        )
+        if agent_session is not None:
+            provider, session_id = agent_session
+            if (
+                event.channel != self._config.channel_id
+                or event.actor != "owner"
+                or event.source != "event"
+                or not self._state.claim_relay(f"codex:{event.key}")
+            ):
+                return True
+            try:
+                queued = (
+                    self._queue_agent(provider, session_id, event.text)
+                    if self._queue_agent is not None
+                    else (
+                        provider == "codex" and self._queue_codex is not None and self._queue_codex(session_id, event.text)
+                    )
+                )
+            except Exception:
+                logger.exception("Could not queue Slack reply to Codex session")
+                queued = False
+            if not queued:
+                if self._post_agent is not None:
+                    self._post_agent(provider, event.root_ts, f"{provider.title()} could not accept this reply.")
+                else:
+                    self._post(event.root_ts, f"{provider.title()} could not accept this reply.")
+            else:
+                logger.info("queued Slack reply for %s session %s", provider, session_id)
+            return True
         session_id = self._state.linked_session(event.root_ts)
         if session_id is None:
             return False
@@ -286,6 +326,49 @@ class Bridge:
                     self._post_reply(self._config.channel_id, root, part)
             self._state.link_session(session_id, root, message_id)
             return root
+
+    def forward_agent(self, provider: str, session_id: str, turn_id: str, text: str, title: str | None = None) -> str | None:
+        if provider not in self._config.enabled_agent_providers or (self._post_forward is None and self._post_agent is None):
+            return None
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", session_id)
+            or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", turn_id)
+            or not 1500 < len(text) <= 39000
+        ):
+            return None
+        with self._forward_lock:
+            claim = f"agent-forward:{provider}:{session_id}:{turn_id}"
+            existing = self._state.agent_thread(provider, session_id)
+            if self._state.claimed_relay(claim):
+                return existing
+            if existing is not None:
+                for part in split_slack_text(_escape_slack_markup(text)):
+                    if self._post_agent is not None:
+                        self._post_agent(provider, existing, part)
+                    else:
+                        self._post_reply(self._config.channel_id, existing, part)
+                self._state.claim_relay(claim)
+                return existing
+            label = " ".join((title or "").split())[:120] or f"{provider} session"
+            head, *overflow = split_slack_text(
+                f"{provider.title()}: {label} [{session_id[-8:]}]\n\n{_escape_slack_markup(text)}"
+            )
+            root = (
+                self._post_agent(provider, "", head)
+                if self._post_agent is not None
+                else self._post_forward(self._config.channel_id, head)
+            )
+            for part in overflow:
+                if self._post_agent is not None:
+                    self._post_agent(provider, root, part)
+                else:
+                    self._post_reply(self._config.channel_id, root, part)
+            self._state.link_agent_session(provider, session_id, root)
+            self._state.claim_relay(claim)
+            return root
+
+    def forward_codex(self, session_id: str, turn_id: str, text: str, title: str | None = None) -> str | None:
+        return self.forward_agent("codex", session_id, turn_id, text, title)
 
     def _claim_transcript(self, session_id: str, operation: str) -> str | None:
         try:
