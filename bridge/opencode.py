@@ -18,6 +18,7 @@ from uuid import uuid4
 _TIMEOUT = 30.0
 _RUN_TIMEOUT = 300.0
 _SESSION_RESPONSE_LIMIT = 65536
+_CONTEXT_RESPONSE_LIMIT = 8 * 1024 * 1024
 _DNS_SLOTS = BoundedSemaphore(4)
 _DELIVERED = "session.inbox.delivered"
 _ENQUEUED = "session.inbox.enqueued"
@@ -444,13 +445,13 @@ class OpenCodeClient:
             raise OpenCodeError(error) from None
         return session_id
 
-    def _read_json(self, path: str, error: str) -> object:
+    def _read_json(self, path: str, error: str, limit: int = _SESSION_RESPONSE_LIMIT) -> object:
         data = bytearray()
         deadline = monotonic() + _TIMEOUT
         with self._request("GET", path, deadline, read_body=True) as chunks:
             for chunk in chunks:
                 _remaining(deadline)
-                if len(data) + len(chunk) > _SESSION_RESPONSE_LIMIT:
+                if len(data) + len(chunk) > limit:
                     raise OpenCodeError(error)
                 data.extend(chunk)
         try:
@@ -489,7 +490,7 @@ class OpenCodeClient:
         if _SESSION_ID.fullmatch(session_id) is None:
             raise OpenCodeError("Invalid OpenCode session ID")
         path = f"{self._sessions}/{quote(session_id, safe='')}/context"
-        messages = self._read_json(path, "Invalid session context response")
+        messages = self._read_json(path, "Invalid session context response", _CONTEXT_RESPONSE_LIMIT)
         if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
             raise OpenCodeError("Invalid session context response")
         return messages

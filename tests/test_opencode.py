@@ -166,6 +166,12 @@ class OpenCodeClientTests(unittest.TestCase):
                 with self.assertRaises(OpenCodeError):
                     client.sessions()
 
+    def test_context_accepts_a_large_payload(self):
+        message = {"id": "msg_big", "type": "assistant", "content": [{"type": "text", "text": "x" * 70000}]}
+        body = json.dumps({"data": [message]}).encode()
+        client = self.make([(200, "application/json", body)])
+        self.assertEqual(client.context(SESSION), [message])
+
     def test_resilient_client_delegates_sessions(self):
         class FakeInner:
             def __init__(self, url, session_id, password, run_timeout=None):
