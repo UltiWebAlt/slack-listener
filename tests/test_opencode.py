@@ -2,10 +2,13 @@ import json
 import socket
 import unittest
 from base64 import b64decode
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import UUID
 
+from bridge.discovery import Service
 from bridge.opencode import OpenCodeClient, OpenCodeError
+from bridge.resilient import ResilientClient
 
 SESSION = "ses_bridge"
 SYNTHETIC = f"/api/session/{SESSION}/synthetic"
@@ -162,6 +165,18 @@ class OpenCodeClientTests(unittest.TestCase):
                 client = self.make([(200, "application/json", body)])
                 with self.assertRaises(OpenCodeError):
                     client.sessions()
+
+    def test_resilient_client_delegates_sessions(self):
+        class FakeInner:
+            def __init__(self, url, session_id, password, run_timeout=None):
+                self.url = url
+
+            def sessions(self):
+                return [{"id": "ses_x"}]
+
+        resilient = ResilientClient(Path("service.json"), SESSION, discover=lambda path: Service("http://127.0.0.1:9", "pw"))
+        with patch("bridge.resilient.OpenCodeClient", FakeInner):
+            self.assertEqual(resilient.sessions(), [{"id": "ses_x"}])
 
     def test_http_and_stream_errors_fail_closed(self):
         error = (503, "text/plain", b"")

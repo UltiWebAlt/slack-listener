@@ -85,3 +85,6 @@ class ResilientClient:
 
     def context(self, session_id: str) -> list[dict]:
         return self._attempt(lambda client: client.context(session_id))
+
+    def sessions(self) -> list[dict]:
+        return self._attempt(lambda client: client.sessions())
